@@ -16,6 +16,15 @@ Kleines Windows-Tray-Programm, das Druckaufträge aus einem Slicer (z. B. PrusaS
 - **Überwachung per MQTT**: Status, Fortschritt, Temperaturen im Dashboard (Linksklick aufs Tray-Icon)
   und als Statusseite im Geräte-Tab des Slicers bzw. im Browser.
 - **Drucksteuerung**: Pause, Fortsetzen, Abbrechen.
+- **Temperatur setzen** (außerhalb von Druckaufträgen): Düse oder Heizbett anklicken, Zielwert
+  eingeben, Enter – der Drucker heizt auf diesen Wert (0 schaltet die Heizung aus).
+- **Filament einziehen / extrudieren** um eine frei wählbare Länge in mm – erst ab 80 °C
+  Düsentemperatur und nicht während eines Druckauftrags.
+- **Kamera auf der Statusseite** (optional): Eine Videostream-URL in den Einstellungen eintragen –
+  der Stream erscheint rechts neben der Statusseite und startet erst per Play-Knopf.
+  RTSP/RTMP/HLS wandelt die Bridge mit dem mitgelieferten ffmpeg um, MJPEG und MP4/WebM laufen direkt.
+  Über **✂ Ausschnitt** lässt sich auf einem Standbild ein Bildbereich aufziehen –
+  danach zeigt die Statusseite nur noch diesen Ausschnitt (z. B. nur das Druckbett).
 - **Einstellungen** (Rechtsklick aufs Tray-Icon → Einstellungen) mit automatischem Ausfüllen:
   - *Vom Anker-Konto abrufen* – Anmeldung mit E-Mail und Passwort; holt User-ID, MQTT-Schlüssel,
     Seriennummer, Druckername, P2P-DUID und IP. **Das Passwort wird nicht gespeichert.**
@@ -30,7 +39,7 @@ sich das Einstellungsfenster.
 **Aus dem Quellcode:**
 
 ```
-pip install paho-mqtt pystray pillow pycryptodome
+pip install paho-mqtt pystray pillow pycryptodome imageio-ffmpeg
 python bridge_tool.pyw
 ```
 
@@ -38,7 +47,7 @@ python bridge_tool.pyw
 
 ```
 pip install pyinstaller
-python -m PyInstaller --noconfirm --onefile --windowed --name M5C-Print-Bridge --icon icon.ico --add-data "icon.png;." --hidden-import pystray._win32 --collect-all Crypto bridge_tool.pyw
+python -m PyInstaller --noconfirm --onefile --windowed --name M5C-Print-Bridge --icon icon.ico --add-data "icon.png;." --hidden-import pystray._win32 --collect-all Crypto --collect-all imageio_ffmpeg bridge_tool.pyw
 ```
 
 ## Slicer einrichten
@@ -83,6 +92,8 @@ das eigene Gerät darunter fällt, ist nicht geklärt.
 | [pystray](https://github.com/moses-palmer/pystray) | Tray-Icon | LGPL-3.0 |
 | [Pillow](https://python-pillow.org) | Bilder, Icon | MIT-CMU (HPND) |
 | [pycryptodome](https://www.pycryptodome.org) | AES, ECDH | BSD-2-Clause / Public Domain |
+| [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg) | liefert ffmpeg für den Videostream | BSD-2-Clause |
+| [FFmpeg](https://ffmpeg.org) (Build von [gyan.dev](https://www.gyan.dev/ffmpeg/builds/), in der exe enthalten) | RTSP → MJPEG | GPL-3.0 – Quellcode: ffmpeg.org |
 | [PyInstaller](https://pyinstaller.org) | exe bauen | GPL-2.0 mit Bootloader-Ausnahme |
 | Python / tkinter | Laufzeit, Oberfläche | PSF-Lizenz |
 

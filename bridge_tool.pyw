@@ -15,6 +15,10 @@ import struct
 import uuid
 import re
 import io
+import datetime
+import subprocess
+import shutil
+import urllib.parse
 from binascii import unhexlify
 from email.parser import BytesParser
 from email.policy import HTTP
@@ -63,6 +67,7 @@ CONFIG_FIELDS = [
     ("octoprint_host", "OctoPrint-Adresse", "127.0.0.1", False),
     ("octoprint_port", "OctoPrint-Port", "5000", False),
     ("octoprint_api_key", "OctoPrint-API-Key (optional)", "", True),
+    ("video_url", "Videostream-URL (optional)", "", False),
 ]
 # Pflichtwerte fuer die MQTT-Verbindung
 CONFIG_REQUIRED = ("email", "user_id", "secret_key", "printer_sn")
@@ -103,9 +108,17 @@ STATUS_LABELS = {
 POPUP_WIDTH = 380
 # Anzeigename: Markennamen nur beschreibend verwenden ("für AnkerMake M5C")
 APP_NAME = "M5C Print Bridge"
-APP_TITLE = f"{APP_NAME} für AnkerMake M5C"
-LOGO_WIDTH = 220      # Logo oben im Dashboard
-POPUP_HEIGHT = 820    # 640 + Platz fuer das Logo
+APP_VERSION = "1.0.2"
+APP_TITLE = f"{APP_NAME} {APP_VERSION} für AnkerMake M5C"
+
+# Grenzen fuer manuelle Steuerung (M5C: Duese max. 300 °C, Bett max. 100 °C)
+NOZZLE_MAX_TEMP = 300
+BED_MAX_TEMP = 100
+EXTRUDE_MIN_TEMP = 80     # Einziehen/Extrudieren erst ab dieser Duesentemperatur
+EXTRUDE_MAX_MM = 100
+EXTRUDE_FEEDRATE = 300  # mm/min (5 mm/s)
+LOGO_WIDTH = 160      # Logo oben im Dashboard
+POPUP_HEIGHT = 930    # 640 + Logo + Filament-Steuerung
 
 
 # ===================== Drucker-Status =====================
@@ -125,11 +138,12 @@ class PrinterState:
         self.max_speed = 0
         self.print_name = ""
         self.print_progress = 0
-        self.print_time = 0
-        self.print_total_time = 0
+        self.print_time = 0        # bisherige Druckdauer (s)
+        self.print_remaining = 0   # Restzeit laut Drucker (s)
         self.print_layer = 0
         self.print_total_layers = 0
         self.filament_used = 0
+        self.filament_unit = "mm"
         self.file_transfer = False
         self.nozzle_type = 0
         self.is_leveled = False
@@ -144,8 +158,11 @@ class PrinterState:
             self.status = data.get("value", 0)
         elif cmd_type == 1001:
             self.print_progress = data.get("progress", 0)
-            self.print_time = data.get("time", 0)
-            self.print_total_time = data.get("totalTime", 0)
+            # Laut Mitschnitt: "time" = Restzeit, "totalTime" = bisherige Dauer (Sekunden),
+            # "filamentUsed" = Gesamtbedarf des Auftrags (konstant, Einheit filamentUnit)
+            self.print_remaining = data.get("time", 0)
+            self.print_time = data.get("totalTime", 0)
+            self.filament_unit = data.get("filamentUnit", self.filament_unit)
             self.print_name = data.get("name", self.print_name)
             self.filament_used = data.get("filamentUsed", 0)
             self.speed = data.get("realSpeed", self.speed)
@@ -179,17 +196,40 @@ class PrinterState:
         """Centigrad-Rohwert in Grad-String."""
         return f"{raw / 100:.0f}"
 
+    def filament_str(self):
+        """Filament "verbraucht / gesamt". Der Drucker meldet in filamentUsed den
+        Gesamtbedarf des Auftrags (bleibt konstant), verbraucht = Gesamt x Fortschritt."""
+        total = self.filament_used
+        used = total * min(1.0, self.progress_pct() / 100)
+        unit = self.filament_unit
+        if unit == "mm" and total >= 1000:
+            total, used, unit = total / 1000, used / 1000, "m"
+        return f"{used:.1f} / {total:g} {unit}"
+
     def progress_pct(self):
         """Fortschritt in Prozent."""
         return self.print_progress / 100
 
     def time_fmt(self, seconds):
-        """Sekunden in h:mm Format."""
+        """Sekunden als hh:mm:ss (wie in AnkerMake Studio)."""
         if seconds <= 0:
+            return "--:--:--"
+        h, rest = divmod(int(seconds), 3600)
+        m, sec = divmod(rest, 60)
+        return f"{h:02d}:{m:02d}:{sec:02d}"
+
+    def end_str(self):
+        """Voraussichtliches Druckende als Uhrzeit (aus Restzeit); morgen/Wochentag falls spaeter."""
+        if self.print_remaining <= 0:
             return "--:--"
-        h = seconds // 3600
-        m = (seconds % 3600) // 60
-        return f"{h}:{m:02d}"
+        end = datetime.datetime.now() + datetime.timedelta(seconds=int(self.print_remaining))
+        days = (end.date() - datetime.date.today()).days
+        clock = end.strftime("%H:%M")
+        if days == 0:
+            return clock
+        if days == 1:
+            return f"morgen {clock}"
+        return f"{('Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So')[end.weekday()]} {clock}"
 
 
 # ===================== MQTT-Verschluesselung =====================
@@ -309,6 +349,19 @@ class AnkerMQTT:
     def print_stop(self):
         self._print_ctrl(4)
 
+    def send_gcode(self, gcode):
+        """G-Code per MQTT ausfuehren (wie Studio DeviceObject::setGcodeCmd)."""
+        logging.info(f"G-Code senden: {gcode!r}")
+        self.send_command({"commandType": 1043, "cmdData": gcode, "cmdLen": len(gcode)})
+
+    def set_temperature(self, which, celsius):
+        """Zieltemperatur setzen: which = "nozzle" oder "bed"."""
+        self.send_gcode(f"{'M104' if which == 'nozzle' else 'M140'} S{int(celsius)}")
+
+    def extrude(self, mm):
+        """Filament bewegen: positiv = extrudieren, negativ = einziehen (relativ, M83)."""
+        self.send_gcode(f"M83\nG1 E{mm:.1f} F{EXTRUDE_FEEDRATE}\nM82")
+
     def _print_ctrl(self, value):
         """Drucksteuerung im Studio-Format; ohne userId ignoriert der Drucker den Befehl."""
         self.send_command({
@@ -392,8 +445,24 @@ STATUS_PAGE = """<!DOCTYPE html>
 <html lang="de"><head><meta charset="utf-8"><title>{{APP_NAME}}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-body{margin:0;background:#121212;color:#e0e0e0;font-family:"Segoe UI",sans-serif}
-main{max-width:520px;margin:0 auto;padding:24px}
+[hidden]{display:none!important}
+body{margin:0;background:#121212;color:#e0e0e0;font-family:"Segoe UI",sans-serif;display:flex;flex-direction:column;min-height:100vh}
+main{width:100%;max-width:520px;flex:none}
+.layout{flex:1;display:flex;gap:24px;justify-content:center;align-items:center;padding:24px}
+aside{flex:1;max-width:960px;min-width:320px}
+@media(max-width:900px){.layout{flex-direction:column}aside{width:100%;max-width:520px}}
+footer{text-align:center;color:#555;font-size:11px;padding:10px 0 14px}
+.small{flex:none;padding:5px 10px;font-size:12px}
+.cwrap{position:relative;user-select:none;cursor:crosshair;line-height:0;overflow:hidden;border-radius:8px;touch-action:none}
+.cwrap img{width:100%;display:block;pointer-events:none}
+#csel{position:absolute;border:2px solid #00c853;box-shadow:0 0 0 9999px rgba(0,0,0,.55);pointer-events:none}
+.crow{display:flex;gap:8px;margin-top:10px}
+.vbox{background:#000;border-radius:10px;aspect-ratio:16/9;position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.vbox img,.vbox video{width:100%;height:100%;object-fit:contain;display:block}
+#vmedia{position:absolute;inset:0}
+#play{flex:none;width:76px;height:76px;border-radius:50%;background:rgba(0,200,83,.9);font-size:30px;padding:0 0 0 6px;position:relative;z-index:1}#play:hover{background:#00c853}
+#vstop{position:absolute;top:10px;right:10px;flex:none;padding:6px 12px;font-size:12px;background:rgba(0,0,0,.6);z-index:2}
+.vhead{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
 header{text-align:center}header img{width:140px}
 h1{font-size:18px;font-weight:600;margin:6px 0 20px;color:#fff}
 .card{background:#1e1e1e;border-radius:10px;padding:16px 18px;margin-bottom:12px}
@@ -407,26 +476,50 @@ h1{font-size:18px;font-weight:600;margin:6px 0 20px;color:#fff}
 .btns{display:flex;gap:8px}
 button{flex:1;border:0;border-radius:6px;padding:10px;font-size:14px;color:#fff;background:#2a2a2a;cursor:pointer}
 button:hover{background:#333}button:disabled{opacity:.35;cursor:default}
-#stop{background:#b71c1c}#msg{color:#9e9e9e;font-size:12px;text-align:center;margin-top:8px}
-</style></head><body><main>
+#stop{background:#b71c1c}#msg{color:#9e9e9e;font-size:12px;text-align:center;margin-top:8px;min-height:16px}
+.temp{border-radius:8px;padding:6px;margin:-6px}.temp.edit{cursor:pointer}.temp.edit:hover{background:#262626}
+.temp input{width:70px;margin-top:6px}
+input{background:#121212;color:#fff;border:1px solid #333;border-radius:5px;padding:6px;font-size:14px}
+input:disabled{color:#555;border-color:#262626}
+.ex{display:flex;gap:8px;align-items:center}.ex .sub{flex:none}
+#retract{background:#1565c0}#extrude{background:#2e7d32}
+.hint{color:#757575;font-size:12px;margin-top:8px}
+.rt{font-size:32px;font-weight:700;color:#00c853;font-variant-numeric:tabular-nums;line-height:1.1}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(84px,1fr));gap:8px;margin-top:8px}
+.st .v{color:#fff;font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
+</style></head><body><div class="layout"><main>
 <header><img src="/bridge/logo.png" alt=""><h1>{{APP_NAME}}</h1></header>
 <div class="card"><div class="row"><div class="dot" id="dot"></div>
 <div><div class="big" id="label">Verbinde …</div><div class="sub" id="sub"></div></div></div></div>
 <div class="card" id="job" hidden><div class="sub" id="name"></div>
-<div class="bar"><div id="bar"></div></div>
-<div class="row" style="justify-content:space-between"><span class="big" id="pct"></span>
-<span class="sub" id="times"></span></div><div class="sub" id="layer"></div></div>
-<div class="card temps"><div><div class="sub">Düse</div><div class="t" id="nozzle">--</div></div>
-<div><div class="sub">Bett</div><div class="t" id="bed">--</div></div></div>
+<div class="row" style="justify-content:space-between;align-items:flex-end;margin-top:10px">
+<div><div class="rt" id="remain"></div><div class="sub" style="color:#00c853">Restzeit</div></div>
+<span class="big" id="pct"></span></div>
+<div class="bar"><div id="bar"></div></div><div class="stats" id="stats"></div></div>
+<div class="card temps"><div class="temp" id="t_nozzle" data-w="nozzle"><div class="sub">Düse</div>
+<div class="t" id="nozzle">--</div><input id="i_nozzle" type="number" min="0" hidden></div>
+<div class="temp" id="t_bed" data-w="bed"><div class="sub">Bett</div><div class="t" id="bed">--</div>
+<input id="i_bed" type="number" min="0" hidden></div></div>
+<div class="card"><div class="ex"><span class="sub">Filament</span>
+<input id="mm" type="number" value="10" min="1" style="width:70px"><span class="sub">mm</span>
+<button id="retract">⬆ Einziehen</button><button id="extrude">⬇ Extrudieren</button></div>
+<div class="hint" id="hint"></div></div>
 <div class="card btns"><button id="pause">⏸ Pause</button><button id="resume">▶ Fortsetzen</button>
 <button id="stop">⏹ Stopp</button></div><div id="msg"></div>
-</main><script>
+</main>
+<aside id="video" hidden><div class="card"><div class="vhead"><span class="sub">Kamera <span id="vmsg"></span></span><button class="small" id="cropbtn" title="Bildausschnitt festlegen">✂ Ausschnitt</button></div>
+<div class="vbox" id="vbox"><div id="vmedia"></div><button id="play" title="Stream starten">▶</button><button id="vstop" hidden>■ Stopp</button></div>
+<div id="crop" hidden><div class="cwrap" id="cwrap"><img id="cimg" alt=""><div id="csel" hidden></div></div>
+<div class="hint" id="cmsg"></div><div class="crow"><button id="csave">Ausschnitt übernehmen</button><button id="cfull">Ganzes Bild</button><button id="ccancel">Abbrechen</button></div></div></div></aside></div>
+<footer id="ver"></footer><script>
 const $=id=>document.getElementById(id);
 const COLORS={0:"#00c853",1:"#2196f3",2:"#ff9800",4:"#00c853",8:"#ff9800"};
+let S=null,editing=null;
+const esc=v=>String(v).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 function temp(cur,target){return cur+"°C"+(target>0?" <small>→ "+target+"°C</small>":"");}
 async function refresh(){
   try{
-    const s=await (await fetch("/bridge/status",{cache:"no-store"})).json();
+    const s=await (await fetch("/bridge/status",{cache:"no-store"})).json();S=s;
     $("label").textContent=s.connected?s.label:"Keine Verbindung zum Drucker";
     $("sub").textContent=s.connected?(s.printing?(s.printer||""):s.sub):"MQTT nicht verbunden";
     $("dot").style.background=s.connected?(COLORS[s.status]||"#9e9e9e"):"#f44336";
@@ -434,27 +527,175 @@ async function refresh(){
     $("name").textContent=s.name||"";
     $("bar").style.width=s.progress+"%";
     $("pct").textContent=s.progress.toFixed(1)+" %";
-    $("times").textContent="Dauer "+s.elapsed+" · Rest "+s.remaining;
-    $("layer").textContent=s.layers>0?"Layer "+s.layer+" / "+s.layers:"";
+    $("remain").textContent=s.remaining;
+    const st=[["Layer",s.layers>0?s.layer+" / "+s.layers:"--"],["Dauer",s.elapsed],["Ende",s.end]];
+    if(s.filament)st.push(["Filament",s.filament]);
+    $("stats").innerHTML=st.map(([k,v])=>'<div class="st"><div class="sub">'+k+'</div><div class="v">'+esc(v)+'</div></div>').join("");
     $("nozzle").innerHTML=temp(s.nozzle,s.nozzle_target);
     $("bed").innerHTML=temp(s.bed,s.bed_target);
     $("pause").disabled=!(s.connected&&s.status==1);
     $("resume").disabled=!(s.connected&&s.status==2);
     $("stop").disabled=!(s.connected&&s.printing);
+    $("ver").textContent="Version "+s.version;
+    setupVideo(s.video_url,s.video_mode,s.video_crop,s.video_aspect);
+    for(const w of ["nozzle","bed"]){$("t_"+w).classList.toggle("edit",s.manual);}
+    if(!s.manual&&editing)endEdit();
+    const ex=s.manual&&s.extrude_ok;
+    $("mm").disabled=$("retract").disabled=$("extrude").disabled=!ex;
+    $("hint").textContent=!s.connected?"Keine Verbindung zum Drucker.":
+      !s.manual?"Temperatur und Filament sind während eines Druckauftrags gesperrt.":
+      !s.extrude_ok?"Einziehen/Extrudieren ab "+s.extrude_min+" °C Düsentemperatur – Temperatur anklicken zum Aufheizen.":
+      "Temperatur anklicken, um eine Zieltemperatur zu setzen.";
   }catch(e){$("label").textContent="Bridge nicht erreichbar";$("dot").style.background="#f44336";}
 }
-async function send(cmd,question){
-  if(question&&!confirm(question))return;
-  const r=await fetch("/bridge/control?cmd="+cmd,{method:"POST",headers:{"X-Bridge":"1"}});
-  $("msg").textContent=r.ok?"Befehl gesendet: "+cmd:"Fehler beim Senden";
-  setTimeout(refresh,1000);
+async function send(cmd,question,value,okText){
+  if(question&&!confirm(question))return false;
+  const q="/bridge/control?cmd="+cmd+(value!==undefined?"&value="+encodeURIComponent(value):"");
+  const r=await fetch(q,{method:"POST",headers:{"X-Bridge":"1"}});
+  let err="";if(!r.ok){try{err=(await r.json()).error}catch(e){err="Fehler beim Senden"}}
+  $("msg").style.color=r.ok?"#00c853":"#f44336";
+  $("msg").textContent=r.ok?(okText||"Befehl gesendet: "+cmd):err;
+  setTimeout(refresh,1000);return r.ok;
 }
+function startEdit(w){
+  if(!S||!S.manual||editing===w)return;endEdit();editing=w;
+  const i=$("i_"+w);i.max=w=="nozzle"?S.nozzle_max:S.bed_max;
+  i.value=w=="nozzle"?(S.nozzle_target_raw||""):(S.bed_target_raw||"");
+  i.hidden=false;i.focus();i.select();
+  $("msg").style.color="#9e9e9e";$("msg").textContent="Zieltemperatur eingeben (0 = aus), Enter zum Senden, Esc zum Abbrechen.";
+}
+function endEdit(){if(!editing)return;$("i_"+editing).hidden=true;editing=null;}
+for(const w of ["nozzle","bed"]){
+  $("t_"+w).onclick=()=>startEdit(w);
+  $("i_"+w).onkeydown=async e=>{
+    if(e.key==="Escape"){endEdit();$("msg").textContent="";}
+    if(e.key==="Enter"){const v=$("i_"+w).value;
+      if(await send(w=="nozzle"?"set_nozzle":"set_bed",null,v,(w=="nozzle"?"Düse":"Heizbett")+": Ziel "+v+" °C gesendet."))endEdit();}
+  };
+}
+$("retract").onclick=()=>send("extrude",null,-Math.abs($("mm").value),Math.abs($("mm").value)+" mm werden eingezogen.");
+$("extrude").onclick=()=>send("extrude",null,Math.abs($("mm").value),Math.abs($("mm").value)+" mm werden extrudiert.");
+let vUrl=null,vMode="",vKey="";
+function setupVideo(url,mode,crop,aspect){
+  const key=url+"|"+mode+"|"+(crop||"");
+  if(key===vKey)return;
+  vKey=key;vUrl=url;vMode=mode;stopVideo();
+  $("vbox").style.aspectRatio=aspect||"16/9";
+  $("cropbtn").hidden=mode==="no_ffmpeg"||!S.ffmpeg;
+  $("video").hidden=!url;
+  if(mode==="no_ffmpeg"){$("play").disabled=true;$("vmsg").textContent="Für diesen Stream fehlt ffmpeg.";}
+  else $("play").disabled=false;
+}
+function playVideo(){
+  if(!vUrl)return;stopVideo();
+  const isVideo=vMode==="video",el=document.createElement(isVideo?"video":"img");
+  if(isVideo){el.autoplay=true;el.muted=true;el.playsInline=true;el.controls=true;}
+  el.onerror=()=>{stopVideo();$("vmsg").textContent="Stream nicht erreichbar.";};
+  el.src=vMode==="proxy"?"/bridge/video?t="+Date.now():vUrl;
+  $("vmedia").appendChild(el);
+  $("play").hidden=true;$("vstop").hidden=false;$("vmsg").textContent=vMode==="proxy"?"Verbinde …":"";
+  if(!isVideo)el.onload=()=>{$("vmsg").textContent="";};
+}
+function stopVideo(){
+  // src leeren beendet die Verbindung, die Bridge stoppt dann ffmpeg
+  for(const el of $("vmedia").querySelectorAll("img,video")){el.onerror=null;el.removeAttribute("src");if(el.load)el.load();el.remove();}
+  $("play").hidden=false;$("vstop").hidden=true;$("vmsg").textContent="";
+}
+$("play").onclick=playVideo;$("vstop").onclick=stopVideo;
+// --- Bildausschnitt: Standbild holen, Rechteck aufziehen, speichern ---
+let sel=null,dragStart=null;
+function showSel(c){
+  sel=c;const el=$("csel");
+  if(!c){el.hidden=true;return;}
+  el.hidden=false;el.style.left=c[0]*100+"%";el.style.top=c[1]*100+"%";
+  el.style.width=c[2]*100+"%";el.style.height=c[3]*100+"%";
+}
+function openCrop(){
+  stopVideo();$("vbox").hidden=true;$("crop").hidden=false;$("cropbtn").disabled=true;
+  showSel(null);$("cmsg").textContent="Standbild wird geladen …";
+  const img=$("cimg");
+  img.onload=()=>{$("cmsg").textContent="Ausschnitt mit der Maus aufziehen.";showSel(S.video_crop);};
+  img.onerror=()=>{$("cmsg").textContent="Standbild nicht abrufbar – ist die Kamera erreichbar?";};
+  img.src="/bridge/snapshot?t="+Date.now();
+}
+function closeCrop(){$("crop").hidden=true;$("vbox").hidden=false;$("cropbtn").disabled=false;$("cimg").removeAttribute("src");}
+function relPos(e){
+  const r=$("cwrap").getBoundingClientRect();
+  return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))];
+}
+$("cwrap").onpointerdown=e=>{if(!$("cimg").naturalWidth)return;dragStart=relPos(e);$("cwrap").setPointerCapture(e.pointerId);showSel([dragStart[0],dragStart[1],0,0]);};
+$("cwrap").onpointermove=e=>{if(!dragStart)return;const p=relPos(e);
+  showSel([Math.min(dragStart[0],p[0]),Math.min(dragStart[1],p[1]),Math.abs(p[0]-dragStart[0]),Math.abs(p[1]-dragStart[1])]);};
+$("cwrap").onpointerup=()=>{dragStart=null;};
+async function saveCrop(value,aspect){
+  const q="/bridge/video_crop?value="+encodeURIComponent(value)+"&aspect="+encodeURIComponent(aspect||"");
+  const r=await fetch(q,{method:"POST",headers:{"X-Bridge":"1"}});
+  if(!r.ok){let err="Fehler";try{err=(await r.json()).error}catch(e){}$("cmsg").textContent=err;return;}
+  closeCrop();await refresh();
+}
+$("csave").onclick=()=>{
+  if(!sel||sel[2]<0.05||sel[3]<0.05){$("cmsg").textContent="Bitte zuerst einen Ausschnitt aufziehen.";return;}
+  const img=$("cimg"),aspect=(sel[2]*img.naturalWidth/(sel[3]*img.naturalHeight)).toFixed(4);
+  saveCrop(sel.map(v=>v.toFixed(4)).join(","),aspect);
+};
+$("cfull").onclick=()=>saveCrop("","");
+$("ccancel").onclick=closeCrop;
+$("cropbtn").onclick=openCrop;
 $("pause").onclick=()=>send("pause");
 $("resume").onclick=()=>send("resume");
 $("stop").onclick=()=>send("stop","Druck wirklich abbrechen?");
 refresh();setInterval(refresh,2000);
 </script></body></html>
 """
+
+
+# --- Videostream fuer die Statusseite ---
+MAX_VIDEO_CLIENTS = 3
+_video_clients = threading.BoundedSemaphore(MAX_VIDEO_CLIENTS)
+
+
+def find_ffmpeg():
+    """Mitgeliefertes ffmpeg (imageio-ffmpeg, auch in der exe) oder ffmpeg aus PATH."""
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return shutil.which("ffmpeg")
+
+
+def parse_crop(value):
+    """Gespeicherten Ausschnitt "x,y,b,h" (Anteile 0..1) lesen; None = ganzes Bild."""
+    try:
+        x, y, w, h = (float(v) for v in str(value or "").split(","))
+    except ValueError:
+        return None
+    if not (0 <= x < 1 and 0 <= y < 1 and 0.02 <= w <= 1 and 0.02 <= h <= 1
+            and x + w <= 1.0001 and y + h <= 1.0001):
+        return None
+    return x, y, w, h
+
+
+def ffmpeg_input(url):
+    """ffmpeg-Eingangsoptionen; RTSP ueber TCP mit 10 s Timeout."""
+    args = []
+    if url.lower().startswith(("rtsp://", "rtsps://")):
+        args += ["-rtsp_transport", "tcp", "-timeout", "10000000"]
+    return args + ["-i", url]
+
+
+def video_mode(url, crop=None):
+    """Wie die Statusseite den Stream zeigt:
+    proxy = Bridge wandelt per ffmpeg in MJPEG um (RTSP, RTMP, HLS oder mit Ausschnitt),
+    video = <video>-Element (MP4/WebM), img = direkt als Bild (MJPEG), "" = kein Stream."""
+    if not url:
+        return ""
+    low = url.lower()
+    if (low.startswith(("rtsp://", "rtsps://", "rtmp://")) or ".m3u8" in low
+            or parse_crop(crop)):
+        return "proxy" if find_ffmpeg() else "no_ffmpeg"
+    if re.search(r"\.(mp4|webm|ogg)(\?|$)", low):
+        return "video"
+    return "img"
 
 
 class ExclusiveHTTPServer(ThreadingHTTPServer):
@@ -509,20 +750,135 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _snapshot(self):
+        """Einzelbild des Streams (ganzes Bild) zum Festlegen des Ausschnitts."""
+        url = self.app.config.get("video_url", "")
+        ffmpeg = find_ffmpeg()
+        if not url or not ffmpeg:
+            self._json(404, {"error": "Kein Videostream oder kein ffmpeg"})
+            return
+        if not _video_clients.acquire(blocking=False):
+            self._json(429, {"error": "Zu viele gleichzeitige Videoabrufe"})
+            return
+        cmd = ([ffmpeg, "-hide_banner", "-loglevel", "error"] + ffmpeg_input(url)
+               + ["-frames:v", "1", "-vf", "scale='min(1920,iw)':-2", "-q:v", "3",
+                  "-f", "image2", "-c:v", "mjpeg", "pipe:1"])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=25, stdin=subprocess.DEVNULL,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if proc.returncode != 0 or not proc.stdout:
+                logging.warning(f"Standbild fehlgeschlagen: {proc.stderr.decode('utf-8', 'replace')[-500:]}")
+                self._json(502, {"error": "Standbild nicht abrufbar"})
+            else:
+                self._send(200, proc.stdout, "image/jpeg")
+        except subprocess.TimeoutExpired:
+            logging.warning("Standbild: Zeitueberschreitung")
+            self._json(504, {"error": "Kamera antwortet nicht"})
+        finally:
+            _video_clients.release()
+
+    def _save_crop(self):
+        """Ausschnitt speichern (POST mit X-Bridge-Header); leerer Wert = ganzes Bild."""
+        if self.headers.get("X-Bridge") != "1":
+            self._json(403, {"error": "Forbidden"})
+            return
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+        value = query.get("value", [""])[0].strip()
+        cfg = self.app.config
+        if not value:
+            cfg.pop("video_crop", None)
+            cfg.pop("video_aspect", None)
+        else:
+            crop = parse_crop(value)
+            try:
+                aspect = float(query.get("aspect", [""])[0])
+            except ValueError:
+                aspect = 0
+            if not crop or not 0.1 < aspect < 10:
+                self._json(400, {"error": "Ungültiger Ausschnitt"})
+                return
+            cfg["video_crop"] = ",".join(f"{v:.4f}" for v in crop)
+            cfg["video_aspect"] = f"{aspect:.4f}"
+        self.app._save_config(cfg)
+        logging.info(f"Video-Ausschnitt: {cfg.get('video_crop', 'ganzes Bild')}")
+        self._json(200, {"ok": True})
+
+    def _stream_video(self):
+        """Videostream per ffmpeg in MJPEG (multipart) umwandeln. ffmpeg laeuft nur,
+        solange die Statusseite den Stream abruft (Play), und endet beim Stoppen."""
+        url = self.app.config.get("video_url", "")
+        ffmpeg = find_ffmpeg()
+        crop = parse_crop(self.app.config.get("video_crop"))
+        if video_mode(url, self.app.config.get("video_crop")) != "proxy" or not ffmpeg:
+            self._json(404, {"error": "Kein umwandelbarer Videostream"})
+            return
+        if not _video_clients.acquire(blocking=False):
+            self._json(429, {"error": "Zu viele gleichzeitige Videoabrufe"})
+            return
+        vf = "scale='min(1280,iw)':-2"
+        if crop:
+            # Ausschnitt in Anteilen der Bildgroesse, auf gerade Pixelzahlen gerundet
+            x, y, w, h = crop
+            vf = (f"crop=trunc(iw*{w:.4f}/2)*2:trunc(ih*{h:.4f}/2)*2:"
+                  f"trunc(iw*{x:.4f}):trunc(ih*{y:.4f})," + vf)
+        cmd = ([ffmpeg, "-hide_banner", "-loglevel", "error"] + ffmpeg_input(url)
+               + ["-an", "-vf", vf, "-r", "10", "-q:v", "6", "-f", "mpjpeg", "pipe:1"])
+        proc = None
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    stdin=subprocess.DEVNULL,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            logging.info("Videostream gestartet")
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace;boundary=ffmpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while True:
+                chunk = proc.stdout.read1(65536)
+                if not chunk:
+                    err = proc.stderr.read().decode("utf-8", "replace").strip()
+                    if err:
+                        logging.warning(f"ffmpeg: {err[-500:]}")
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass  # Statusseite hat den Stream beendet (Stopp)
+        except OSError as e:
+            logging.error(f"Videostream fehlgeschlagen: {e}")
+        finally:
+            if proc and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            _video_clients.release()
+            logging.info("Videostream beendet")
+
     def _status_json(self):
         """Druckerstatus fuer die Statusseite (Geraete-Tab im Slicer)."""
         s = self.app.state
         label, sub, _color = STATUS_LABELS.get(s.status, ("Unbekannt", "", None))
-        remaining = s.print_total_time - s.print_time if s.print_total_time > s.print_time else 0
         return {
             "connected": s.connected, "status": s.status, "label": label, "sub": sub,
             "printing": s.status in (1, 2, 8), "busy": self.app.is_busy(),
             "name": s.print_name, "progress": round(s.progress_pct(), 1),
-            "elapsed": s.time_fmt(s.print_time), "remaining": s.time_fmt(remaining),
+            "elapsed": s.time_fmt(s.print_time), "remaining": s.time_fmt(s.print_remaining),
             "layer": s.print_layer, "layers": s.print_total_layers,
+            "end": s.end_str(),
+            "filament": s.filament_str() if s.filament_used else "",
             "nozzle": s.temp_str(s.nozzle_temp), "nozzle_target": s.temp_str(s.nozzle_target),
             "bed": s.temp_str(s.bed_temp), "bed_target": s.temp_str(s.bed_target),
             "printer": self.app.config.get("printer_name", ""),
+            "version": APP_VERSION,
+            "video_url": self.app.config.get("video_url", ""),
+            "video_mode": video_mode(self.app.config.get("video_url", ""),
+                                     self.app.config.get("video_crop")),
+            "video_crop": parse_crop(self.app.config.get("video_crop")),
+            "video_aspect": self.app.config.get("video_aspect", "") if parse_crop(
+                self.app.config.get("video_crop")) else "",
+            "ffmpeg": bool(find_ffmpeg()),
+            "manual": self.app.state.connected and s.status not in (1, 2, 8) and not self.app.is_busy(),
+            "extrude_ok": s.nozzle_temp >= EXTRUDE_MIN_TEMP * 100,
+            "extrude_min": EXTRUDE_MIN_TEMP, "nozzle_max": NOZZLE_MAX_TEMP, "bed_max": BED_MAX_TEMP,
+            "nozzle_target_raw": s.nozzle_target // 100, "bed_target_raw": s.bed_target // 100,
             # Diagnose: wohin die Bridge tatsaechlich loggt
             "log": [getattr(h, "baseFilename", type(h).__name__) for h in logging.getLogger().handlers],
         }
@@ -536,6 +892,12 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             return
         if path == "/bridge/status":
             self._json(200, self._status_json())
+            return
+        if path == "/bridge/video":
+            self._stream_video()
+            return
+        if path == "/bridge/snapshot":
+            self._snapshot()
             return
         if path == "/bridge/logo.png":
             try:
@@ -555,18 +917,26 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "Not found"})
 
     def do_POST(self):
+        if self.path.split("?")[0] == "/bridge/video_crop":
+            self._save_crop()
+            return
         if self.path.split("?")[0] == "/bridge/control":
             # Eigener Header: fremde Webseiten koennen ihn ohne CORS-Freigabe nicht setzen
             if self.headers.get("X-Bridge") != "1":
                 self._json(403, {"error": "Forbidden"})
                 return
-            cmd = self.path.split("cmd=")[-1] if "cmd=" in self.path else ""
-            if cmd not in ("pause", "resume", "stop"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            cmd = query.get("cmd", [""])[0]
+            value = query.get("value", [None])[0]
+            if cmd not in ("pause", "resume", "stop", "set_nozzle", "set_bed", "extrude"):
                 self._json(400, {"error": "Unknown command"})
                 return
-            logging.info(f"Statusseite: Befehl {cmd}")
-            self.app._handle_command(cmd)
-            self._json(200, {"ok": True})
+            logging.info(f"Statusseite: Befehl {cmd} {value or ''}")
+            err = self.app._handle_command(cmd, value)
+            if err:
+                self._json(409, {"error": err})
+            else:
+                self._json(200, {"ok": True})
             return
         if not self._authorized():
             return
@@ -764,6 +1134,52 @@ class BridgePopup:
                                        font=("Segoe UI", 9), anchor="w")
         self.bed_target_lbl.pack(fill=tk.X)
 
+        # Temperatur per Klick setzen (nur ausserhalb von Druckauftraegen)
+        self._temp_edit = None
+        for which, card, target_lbl in (("nozzle", nozzle_card, self.nozzle_target_lbl),
+                                        ("bed", bed_card, self.bed_target_lbl)):
+            entry = tk.Entry(card, width=6, font=("Segoe UI", 10), bg=BG_DARK, fg=TEXT_WHITE,
+                             insertbackground=TEXT_WHITE, relief=tk.FLAT, bd=3)
+            entry.bind("<Return>", lambda e, w=which: self._submit_temp(w))
+            entry.bind("<Escape>", lambda e: self._end_temp_edit())
+            setattr(self, f"{which}_entry", entry)
+            for widget in (card, *card.winfo_children()):
+                widget.bind("<Button-1>", lambda e, w=which: self._start_temp_edit(w))
+        self.temp_cards = {"nozzle": nozzle_card, "bed": bed_card}
+
+        # --- Filament einziehen / extrudieren ---
+        self.extrude_frame = tk.Frame(content, bg=BG_DARK)
+        self.extrude_frame.pack(fill=tk.X, pady=(8, 0))
+        ex_card = tk.Frame(self.extrude_frame, bg=BG_CARD, padx=10, pady=8)
+        ex_card.pack(fill=tk.X)
+        ex_row = tk.Frame(ex_card, bg=BG_CARD)
+        ex_row.pack(fill=tk.X)
+        tk.Label(ex_row, text="Filament", fg=TEXT_GRAY, bg=BG_CARD,
+                 font=("Segoe UI", 10)).pack(side=tk.LEFT)
+        self.extrude_var = tk.StringVar(value="10")
+        self.extrude_entry = tk.Entry(ex_row, textvariable=self.extrude_var, width=5,
+                                      font=("Segoe UI", 10), bg=BG_DARK, fg=TEXT_WHITE,
+                                      disabledbackground=BG_CARD_HOVER,
+                                      disabledforeground=TEXT_DARK, insertbackground=TEXT_WHITE,
+                                      relief=tk.FLAT, bd=3, justify="right")
+        self.extrude_entry.pack(side=tk.LEFT, padx=(8, 2))
+        tk.Label(ex_row, text="mm", fg=TEXT_GRAY, bg=BG_CARD,
+                 font=("Segoe UI", 10)).pack(side=tk.LEFT)
+        self.extrude_btn = tk.Label(ex_row, text="▼ Extrudieren", font=("Segoe UI Semibold", 9),
+                                    padx=8, pady=4)
+        self.extrude_btn.pack(side=tk.RIGHT)
+        self.extrude_btn.bind("<Button-1>", lambda e: self._on_extrude(1))
+        self.retract_btn = tk.Label(ex_row, text="▲ Einziehen", font=("Segoe UI Semibold", 9),
+                                    padx=8, pady=4)
+        self.retract_btn.pack(side=tk.RIGHT, padx=(0, 6))
+        self.retract_btn.bind("<Button-1>", lambda e: self._on_extrude(-1))
+        self.ctrl_msg = tk.Label(ex_card, text="", fg=TEXT_DARK, bg=BG_CARD,
+                                 font=("Segoe UI", 8), anchor="w", wraplength=POPUP_WIDTH - 60,
+                                 justify="left")
+        self.ctrl_msg.pack(fill=tk.X, pady=(4, 0))
+        self._msg_until = 0
+        self._extrude_enabled = False
+
         # --- Druck-Info (anfangs versteckt) ---
         self.print_frame = tk.Frame(content, bg=BG_DARK)
         self.print_frame.pack(fill=tk.X, pady=(10, 0))
@@ -811,19 +1227,19 @@ class BridgePopup:
         ctrl_card.columnconfigure(1, weight=1)
         ctrl_card.columnconfigure(2, weight=1)
 
-        self.pause_btn = tk.Label(ctrl_card, text="⏸ Pause", fg=TEXT_WHITE,
+        self.pause_btn = tk.Label(ctrl_card, text="❚❚ Pause", fg=TEXT_WHITE,
                                    bg=ACCENT_BLUE, font=("Segoe UI Semibold", 10),
                                    cursor="hand2", pady=6, anchor="center")
         self.pause_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3))
         self.pause_btn.bind("<Button-1>", lambda e: self._on_pause())
 
-        self.resume_btn = tk.Label(ctrl_card, text="▶ Weiter", fg=TEXT_WHITE,
+        self.resume_btn = tk.Label(ctrl_card, text="► Weiter", fg=TEXT_WHITE,
                                     bg=ACCENT_GREEN, font=("Segoe UI Semibold", 10),
                                     cursor="hand2", pady=6, anchor="center")
         self.resume_btn.grid(row=0, column=1, sticky="ew", padx=3)
         self.resume_btn.bind("<Button-1>", lambda e: self._on_resume())
 
-        self.stop_btn = tk.Label(ctrl_card, text="⏹ Stopp", fg=TEXT_WHITE,
+        self.stop_btn = tk.Label(ctrl_card, text="■ Stopp", fg=TEXT_WHITE,
                                   bg=ACCENT_RED, font=("Segoe UI Semibold", 10),
                                   cursor="hand2", pady=6, anchor="center")
         self.stop_btn.grid(row=0, column=2, sticky="ew", padx=(3, 0))
@@ -840,7 +1256,7 @@ class BridgePopup:
         info_card.columnconfigure(2, weight=1)
 
         self.fan_lbl = self._mini_stat(info_card, "Lüfter", "--", 0)
-        self.speed_stat = self._mini_stat(info_card, "Speed", "--", 1)
+        self.speed_stat = self._mini_stat(info_card, "Ende", "--", 1)
         self.filament_lbl = self._mini_stat(info_card, "Filament", "--", 2)
 
         # --- Senden-Button ---
@@ -878,6 +1294,105 @@ class BridgePopup:
         x = self.popup.winfo_x() + event.x - self._drag_data["x"]
         y = self.popup.winfo_y() + event.y - self._drag_data["y"]
         self.popup.geometry(f"+{x}+{y}")
+
+    # --- Manuelle Steuerung: Temperatur und Filament ---
+
+    def _manual_allowed(self):
+        s = self.state
+        return s.connected and s.status not in (1, 2, 8)
+
+    def _show_msg(self, text, color=TEXT_GRAY, seconds=5):
+        self.ctrl_msg.config(text=text, fg=color)
+        self._msg_until = time.time() + seconds
+
+    def _start_temp_edit(self, which):
+        if not self._manual_allowed():
+            self._show_msg("Temperatur ist während eines Druckauftrags nicht änderbar.",
+                           ACCENT_ORANGE)
+            return
+        if self._temp_edit == which:
+            return
+        self._end_temp_edit()
+        self._temp_edit = which
+        target = self.state.nozzle_target if which == "nozzle" else self.state.bed_target
+        lbl = self.nozzle_target_lbl if which == "nozzle" else self.bed_target_lbl
+        entry = getattr(self, f"{which}_entry")
+        lbl.pack_forget()
+        entry.delete(0, tk.END)
+        entry.insert(0, str(target // 100) if target > 0 else "")
+        entry.pack(fill=tk.X, pady=(2, 0))
+        entry.focus_force()
+        entry.select_range(0, tk.END)
+        limit = NOZZLE_MAX_TEMP if which == "nozzle" else BED_MAX_TEMP
+        self._show_msg(f"Zieltemperatur eingeben (0–{limit} °C), Enter zum Senden, "
+                       "Esc zum Abbrechen. 0 schaltet die Heizung aus.", TEXT_GRAY, 30)
+
+    def _end_temp_edit(self):
+        if not self._temp_edit:
+            return
+        which = self._temp_edit
+        self._temp_edit = None
+        getattr(self, f"{which}_entry").pack_forget()
+        lbl = self.nozzle_target_lbl if which == "nozzle" else self.bed_target_lbl
+        lbl.pack(fill=tk.X)
+        self._show_msg("", seconds=0)
+
+    def _submit_temp(self, which):
+        value = getattr(self, f"{which}_entry").get().strip().replace(",", ".")
+        cmd = "set_nozzle" if which == "nozzle" else "set_bed"
+        err = self.on_command(cmd, value) if self.on_command else "Nicht verfügbar"
+        if err:
+            self._show_msg(err, ACCENT_RED, 30)
+            return
+        self._end_temp_edit()
+        name = "Düse" if which == "nozzle" else "Heizbett"
+        self._show_msg(f"{name}: Ziel {float(value):.0f} °C gesendet.", ACCENT_GREEN)
+
+    def _on_extrude(self, direction):
+        if not self._extrude_enabled:
+            return
+        value = self.extrude_var.get().strip().replace(",", ".")
+        try:
+            mm = abs(float(value)) * direction
+        except ValueError:
+            self._show_msg("Bitte eine Zahl in mm eingeben.", ACCENT_RED)
+            return
+        err = self.on_command("extrude", mm) if self.on_command else "Nicht verfügbar"
+        if err:
+            self._show_msg(err, ACCENT_RED)
+        else:
+            what = "eingezogen" if direction < 0 else "extrudiert"
+            self._show_msg(f"{abs(mm):g} mm werden {what}.", ACCENT_GREEN)
+
+    def _refresh_manual(self):
+        """Temperaturkarten und Filament-Steuerung je nach Druckerzustand freigeben."""
+        s = self.state
+        allowed = self._manual_allowed()
+        for card in self.temp_cards.values():
+            cursor = "hand2" if allowed else "arrow"
+            for widget in (card, *card.winfo_children()):
+                widget.config(cursor=cursor)
+        if not allowed and self._temp_edit:
+            self._end_temp_edit()
+        self._extrude_enabled = allowed and s.nozzle_temp >= EXTRUDE_MIN_TEMP * 100
+        state = tk.NORMAL if self._extrude_enabled else tk.DISABLED
+        self.extrude_entry.config(state=state)
+        for btn, color in ((self.retract_btn, ACCENT_BLUE), (self.extrude_btn, ACCENT_GREEN)):
+            if self._extrude_enabled:
+                btn.config(bg=color, fg=TEXT_WHITE, cursor="hand2")
+            else:
+                btn.config(bg=BG_CARD_HOVER, fg=TEXT_DARK, cursor="arrow")
+        if time.time() >= self._msg_until:
+            if not s.connected:
+                hint = "Keine Verbindung zum Drucker."
+            elif not allowed:
+                hint = "Während eines Druckauftrags gesperrt."
+            elif not self._extrude_enabled:
+                hint = (f"Einziehen/Extrudieren ab {EXTRUDE_MIN_TEMP} °C Düsentemperatur – "
+                        "Düse anklicken zum Aufheizen.")
+            else:
+                hint = "Temperatur anklicken, um eine Zieltemperatur zu setzen."
+            self.ctrl_msg.config(text=hint, fg=TEXT_DARK)
 
     def _on_pause(self):
         if self.on_command:
@@ -964,19 +1479,15 @@ class BridgePopup:
             self.progress_lbl.config(text=f"{pct:.1f}%")
 
             elapsed = s.time_fmt(s.print_time)
-            remaining = s.time_fmt(s.print_total_time - s.print_time
-                                    if s.print_total_time > s.print_time else 0)
-            self.time_lbl.config(text=f"Dauer: {elapsed}  ·  Restzeit: {remaining}")
+            remaining = s.time_fmt(s.print_remaining)
+            self.time_lbl.config(text=f"Rest: {remaining}  ·  Dauer: {elapsed}  ·  Ende: {s.end_str()}")
 
             if s.print_total_layers > 0:
                 self.layer_lbl.config(text=f"Layer: {s.print_layer} / {s.print_total_layers}")
             else:
                 self.layer_lbl.config(text="")
 
-            if s.speed > 0:
-                self.speed_lbl.config(text=f"Geschwindigkeit: {s.speed} mm/s")
-            else:
-                self.speed_lbl.config(text="")
+            self.speed_lbl.config(text="")  # Filament/Ende stehen in der Info-Leiste
 
             # Pack-Reihenfolge sicherstellen: print, ctrl, info
             if not self.print_frame.winfo_ismapped():
@@ -990,14 +1501,16 @@ class BridgePopup:
             self.print_frame.pack_forget()
             self.ctrl_frame.pack_forget()
 
+        self._refresh_manual()
+
         # Mini-Stats
         fan_pct = f"{s.fan}%" if s.fan > 0 else "Aus"
         self.fan_lbl.config(text=fan_pct)
 
-        speed_txt = f"{s.speed}" if s.speed > 0 else "--"
-        self.speed_stat.config(text=speed_txt)
+        # 1006 "value" ist keine mm/s-Angabe -> statt Tempo das Druckende zeigen
+        self.speed_stat.config(text=s.end_str() if s.status in (1, 2, 8) else "--")
 
-        filament = f"{s.filament_used:.1f}m" if s.filament_used > 0 else "--"
+        filament = s.filament_str() if s.filament_used > 0 else "--"
         self.filament_lbl.config(text=filament)
 
     def update_from_mqtt(self):
@@ -1065,7 +1578,7 @@ class BridgeTool:
             return
         win = tk.Toplevel(self.root)
         self._settings_win = win
-        win.title(f"{APP_NAME} – Einstellungen")
+        win.title(f"{APP_NAME} {APP_VERSION} – Einstellungen")
         win.configure(bg=BG_DARK)
         win.resizable(False, False)
         win.attributes("-topmost", True)
@@ -1389,6 +1902,8 @@ class BridgeTool:
             return "OctoPrint-Port muss eine Zahl zwischen 1 und 65535 sein."
         if new["printer_ip"] and not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", new["printer_ip"]):
             return "Drucker-IP muss eine IPv4-Adresse sein (z. B. 192.168.178.10)."
+        if new.get("video_url") and not re.fullmatch(r"(https?|rtsps?|rtmp)://\S+", new["video_url"]):
+            return "Videostream-URL muss mit http://, https:// oder rtsp:// beginnen."
         return None
 
     def _apply_config(self, new):
@@ -1397,6 +1912,11 @@ class BridgeTool:
         # Im selben dict aendern: Popup und Server halten eine Referenz darauf
         self.config.clear()
         self.config.update(new)
+        # Bildausschnitt gilt nur fuer dieselbe Kamera-URL
+        if old.get("video_url") == new.get("video_url"):
+            for key in ("video_crop", "video_aspect"):
+                if key in old:
+                    self.config[key] = old[key]
         self._save_config(self.config)
         logging.info("Einstellungen gespeichert")
 
@@ -1453,6 +1973,38 @@ class BridgeTool:
             self.mqtt_client.print_stop()
         elif cmd == "send_file" and arg:
             threading.Thread(target=self._send_file, args=(arg,), daemon=True).start()
+        elif cmd in ("set_nozzle", "set_bed", "extrude"):
+            err = self.manual_control_error(cmd, arg)
+            if err:
+                logging.warning(f"Befehl {cmd} {arg} abgelehnt: {err}")
+                return err
+            if cmd == "extrude":
+                self.mqtt_client.extrude(float(arg))
+            else:
+                self.mqtt_client.set_temperature("nozzle" if cmd == "set_nozzle" else "bed", arg)
+        return None
+
+    def manual_control_error(self, cmd, value):
+        """Prueft Temperatur-/Extrusionsbefehle. Rueckgabe: Fehlertext oder None."""
+        s = self.state
+        if not self.mqtt_client or not s.connected:
+            return "Keine Verbindung zum Drucker."
+        if self.is_busy() or s.status in (1, 2, 8):
+            return "Während eines Druckauftrags nicht möglich."
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return "Bitte eine Zahl eingeben."
+        if cmd == "set_nozzle" and not 0 <= value <= NOZZLE_MAX_TEMP:
+            return f"Düse: 0 bis {NOZZLE_MAX_TEMP} °C."
+        if cmd == "set_bed" and not 0 <= value <= BED_MAX_TEMP:
+            return f"Heizbett: 0 bis {BED_MAX_TEMP} °C."
+        if cmd == "extrude":
+            if not 0 < abs(value) <= EXTRUDE_MAX_MM:
+                return f"Länge: 1 bis {EXTRUDE_MAX_MM} mm."
+            if s.nozzle_temp < EXTRUDE_MIN_TEMP * 100:
+                return f"Düse erst auf mindestens {EXTRUDE_MIN_TEMP} °C aufheizen."
+        return None
 
     def is_busy(self):
         """Drucker druckt/heizt/pausiert oder ein Transfer laeuft bereits."""
