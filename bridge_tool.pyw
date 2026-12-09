@@ -3,6 +3,7 @@ AnkerMake M5C Bridge Tool
 Tray-App mit MQTT-Monitoring und GCode-Transfer.
 """
 import threading
+import socket
 import tkinter as tk
 import tkinter.filedialog as filedialog
 import json
@@ -41,7 +42,8 @@ LOG_PATH = os.path.join(DATA_DIR, "bridge_debug.log")
 # Icon: in der exe aus dem entpackten Bundle (_MEIPASS), sonst neben dem Skript
 ICON_PATH = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))),
                          "icon.png")
-logging.basicConfig(filename=LOG_PATH, level=logging.DEBUG,
+# force=True: eigenes Datei-Log auch dann, wenn eine Bibliothek beim Import schon Logging eingerichtet hat
+logging.basicConfig(filename=LOG_PATH, level=logging.DEBUG, force=True,
                     format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 
 # --- KONFIGURATION ---
@@ -385,6 +387,97 @@ def parse_multipart(content_type, body):
     return fields
 
 
+# Statusseite fuer den Geraete-Tab von OrcaSlicer/PrusaSlicer (laedt http://host:port/)
+STATUS_PAGE = """<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><title>{{APP_NAME}}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{margin:0;background:#121212;color:#e0e0e0;font-family:"Segoe UI",sans-serif}
+main{max-width:520px;margin:0 auto;padding:24px}
+header{text-align:center}header img{width:140px}
+h1{font-size:18px;font-weight:600;margin:6px 0 20px;color:#fff}
+.card{background:#1e1e1e;border-radius:10px;padding:16px 18px;margin-bottom:12px}
+.row{display:flex;align-items:center;gap:10px}
+.dot{width:12px;height:12px;border-radius:50%;background:#f44336;flex:none}
+.big{font-size:20px;font-weight:600;color:#fff}.sub{color:#9e9e9e;font-size:13px;word-break:break-all}
+.bar{height:8px;background:#333;border-radius:4px;overflow:hidden;margin:10px 0 6px}
+.bar div{height:100%;width:0;background:#00c853;transition:width .5s}
+.temps{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.t{font-size:26px;font-weight:600;color:#fff}.t small{font-size:13px;color:#9e9e9e;font-weight:400}
+.btns{display:flex;gap:8px}
+button{flex:1;border:0;border-radius:6px;padding:10px;font-size:14px;color:#fff;background:#2a2a2a;cursor:pointer}
+button:hover{background:#333}button:disabled{opacity:.35;cursor:default}
+#stop{background:#b71c1c}#msg{color:#9e9e9e;font-size:12px;text-align:center;margin-top:8px}
+</style></head><body><main>
+<header><img src="/bridge/logo.png" alt=""><h1>{{APP_NAME}}</h1></header>
+<div class="card"><div class="row"><div class="dot" id="dot"></div>
+<div><div class="big" id="label">Verbinde …</div><div class="sub" id="sub"></div></div></div></div>
+<div class="card" id="job" hidden><div class="sub" id="name"></div>
+<div class="bar"><div id="bar"></div></div>
+<div class="row" style="justify-content:space-between"><span class="big" id="pct"></span>
+<span class="sub" id="times"></span></div><div class="sub" id="layer"></div></div>
+<div class="card temps"><div><div class="sub">Düse</div><div class="t" id="nozzle">--</div></div>
+<div><div class="sub">Bett</div><div class="t" id="bed">--</div></div></div>
+<div class="card btns"><button id="pause">⏸ Pause</button><button id="resume">▶ Fortsetzen</button>
+<button id="stop">⏹ Stopp</button></div><div id="msg"></div>
+</main><script>
+const $=id=>document.getElementById(id);
+const COLORS={0:"#00c853",1:"#2196f3",2:"#ff9800",4:"#00c853",8:"#ff9800"};
+function temp(cur,target){return cur+"°C"+(target>0?" <small>→ "+target+"°C</small>":"");}
+async function refresh(){
+  try{
+    const s=await (await fetch("/bridge/status",{cache:"no-store"})).json();
+    $("label").textContent=s.connected?s.label:"Keine Verbindung zum Drucker";
+    $("sub").textContent=s.connected?(s.printing?(s.printer||""):s.sub):"MQTT nicht verbunden";
+    $("dot").style.background=s.connected?(COLORS[s.status]||"#9e9e9e"):"#f44336";
+    $("job").hidden=!s.printing;
+    $("name").textContent=s.name||"";
+    $("bar").style.width=s.progress+"%";
+    $("pct").textContent=s.progress.toFixed(1)+" %";
+    $("times").textContent="Dauer "+s.elapsed+" · Rest "+s.remaining;
+    $("layer").textContent=s.layers>0?"Layer "+s.layer+" / "+s.layers:"";
+    $("nozzle").innerHTML=temp(s.nozzle,s.nozzle_target);
+    $("bed").innerHTML=temp(s.bed,s.bed_target);
+    $("pause").disabled=!(s.connected&&s.status==1);
+    $("resume").disabled=!(s.connected&&s.status==2);
+    $("stop").disabled=!(s.connected&&s.printing);
+  }catch(e){$("label").textContent="Bridge nicht erreichbar";$("dot").style.background="#f44336";}
+}
+async function send(cmd,question){
+  if(question&&!confirm(question))return;
+  const r=await fetch("/bridge/control?cmd="+cmd,{method:"POST",headers:{"X-Bridge":"1"}});
+  $("msg").textContent=r.ok?"Befehl gesendet: "+cmd:"Fehler beim Senden";
+  setTimeout(refresh,1000);
+}
+$("pause").onclick=()=>send("pause");
+$("resume").onclick=()=>send("resume");
+$("stop").onclick=()=>send("stop","Druck wirklich abbrechen?");
+refresh();setInterval(refresh,2000);
+</script></body></html>
+"""
+
+
+class ExclusiveHTTPServer(ThreadingHTTPServer):
+    """HTTP-Server mit exklusivem Port: unter Windows erlaubt SO_REUSEADDR sonst
+    mehreren Programmen denselben Port – Uploads landen dann beim falschen."""
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def acquire_single_instance():
+    """Nur eine Bridge pro Benutzer: benannter Windows-Mutex. False, wenn schon eine laeuft."""
+    if os.name != "nt":
+        return True
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    acquire_single_instance.handle = kernel32.CreateMutexW(None, False, "Local\\M5CPrintBridge")
+    return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+
+
 class OctoPrintHandler(BaseHTTPRequestHandler):
     """Minimale OctoPrint-API fuer PrusaSlicer/OrcaSlicer ("Hochladen und drucken")."""
     app = None
@@ -408,10 +501,51 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _send(self, code, body, content_type):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _status_json(self):
+        """Druckerstatus fuer die Statusseite (Geraete-Tab im Slicer)."""
+        s = self.app.state
+        label, sub, _color = STATUS_LABELS.get(s.status, ("Unbekannt", "", None))
+        remaining = s.print_total_time - s.print_time if s.print_total_time > s.print_time else 0
+        return {
+            "connected": s.connected, "status": s.status, "label": label, "sub": sub,
+            "printing": s.status in (1, 2, 8), "busy": self.app.is_busy(),
+            "name": s.print_name, "progress": round(s.progress_pct(), 1),
+            "elapsed": s.time_fmt(s.print_time), "remaining": s.time_fmt(remaining),
+            "layer": s.print_layer, "layers": s.print_total_layers,
+            "nozzle": s.temp_str(s.nozzle_temp), "nozzle_target": s.temp_str(s.nozzle_target),
+            "bed": s.temp_str(s.bed_temp), "bed_target": s.temp_str(s.bed_target),
+            "printer": self.app.config.get("printer_name", ""),
+            # Diagnose: wohin die Bridge tatsaechlich loggt
+            "log": [getattr(h, "baseFilename", type(h).__name__) for h in logging.getLogger().handlers],
+        }
+
     def do_GET(self):
+        path = self.path.split("?")[0]
+        # Statusseite ohne API-Key: der Geraete-Tab des Slicers sendet keinen Key mit
+        if path in ("/", "/index.html"):
+            page = STATUS_PAGE.replace("{{APP_NAME}}", APP_NAME).encode("utf-8")
+            self._send(200, page, "text/html; charset=utf-8")
+            return
+        if path == "/bridge/status":
+            self._json(200, self._status_json())
+            return
+        if path == "/bridge/logo.png":
+            try:
+                with open(ICON_PATH, "rb") as f:
+                    self._send(200, f.read(), "image/png")
+            except OSError:
+                self._json(404, {"error": "Not found"})
+            return
         if not self._authorized():
             return
-        path = self.path.split("?")[0]
         if path == "/api/version":
             self._json(200, {"api": "0.1", "server": OCTOPRINT_VERSION,
                              "text": f"OctoPrint {OCTOPRINT_VERSION}"})
@@ -421,6 +555,19 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "Not found"})
 
     def do_POST(self):
+        if self.path.split("?")[0] == "/bridge/control":
+            # Eigener Header: fremde Webseiten koennen ihn ohne CORS-Freigabe nicht setzen
+            if self.headers.get("X-Bridge") != "1":
+                self._json(403, {"error": "Forbidden"})
+                return
+            cmd = self.path.split("cmd=")[-1] if "cmd=" in self.path else ""
+            if cmd not in ("pause", "resume", "stop"):
+                self._json(400, {"error": "Unknown command"})
+                return
+            logging.info(f"Statusseite: Befehl {cmd}")
+            self.app._handle_command(cmd)
+            self._json(200, {"ok": True})
+            return
         if not self._authorized():
             return
         if self.path.split("?")[0] != "/api/files/local":
@@ -1324,9 +1471,17 @@ class BridgeTool:
         port = int(self.config.get("octoprint_port", 5000))
         OctoPrintHandler.app = self
         try:
-            self.octoprint_server = ThreadingHTTPServer((host, port), OctoPrintHandler)
+            self.octoprint_server = ExclusiveHTTPServer((host, port), OctoPrintHandler)
         except OSError as e:
             logging.error(f"OctoPrint-Server auf {host}:{port} nicht startbar: {e}")
+            # Hinweis erst, wenn das Tray-Icon sichtbar ist
+            def warn():
+                try:
+                    self.tray_icon.notify(f"Port {port} ist belegt – Slicer-Upload nicht möglich. "
+                                          "Läuft schon ein anderes Programm darauf?", APP_NAME)
+                except Exception:
+                    pass
+            self.root.after(3000, warn)
             return
         threading.Thread(target=self.octoprint_server.serve_forever, daemon=True).start()
         logging.info(f"OctoPrint-Server laeuft auf http://{host}:{port}")
@@ -1418,5 +1573,12 @@ class BridgeTool:
 
 
 if __name__ == "__main__":
+    if not acquire_single_instance():
+        logging.warning("Bridge laeuft bereits – zweiter Start beendet")
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            None, f"{APP_NAME} läuft bereits (Symbol im Infobereich der Taskleiste).",
+            APP_NAME, 0x40)
+        sys.exit(0)
     app = BridgeTool()
     app.run()

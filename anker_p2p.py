@@ -176,16 +176,29 @@ class AnkerP2P:
         """LAN-Verbindung aufbauen."""
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.settimeout(2.0)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self.sock.bind(("", 0))
         self.peer_addr = (self.ip, PPPP_LAN_PORT)
+        self._punched = False
 
         self._running = True
         self._recv_thread = threading.Thread(target=self._recv_loop, daemon=True)
         self._recv_thread.start()
 
-        self._send_pkt(PKT_LAN_SEARCH)
+        # Der Drucker antwortet von einem anderen Port als 32108. Auf eine Unicast-Anfrage
+        # verwirft die Windows-Firewall diese Antwort, wenn das Programm keine Freigabe hat
+        # (z. B. die gepackte exe). Antworten auf Broadcasts laesst Windows durch.
+        search = struct.pack(">BBH", PPPP_MAGIC, PKT_LAN_SEARCH, 0)
         deadline = time.time() + timeout
+        next_search = 0
         while not self.connected and time.time() < deadline:
+            if time.time() >= next_search and not self._punched:
+                for target in ((self.ip, PPPP_LAN_PORT), ("255.255.255.255", PPPP_LAN_PORT)):
+                    try:
+                        self.sock.sendto(search, target)
+                    except OSError:
+                        pass
+                next_search = time.time() + 1.0
             time.sleep(0.1)
 
         if not self.connected:
@@ -370,8 +383,11 @@ class AnkerP2P:
                 continue
             except OSError:
                 break
+            # Nur Pakete des Druckers; Antworten anderer Geraete auf den Broadcast ignorieren
+            if addr[0] != self.ip:
+                continue
             # Peer-Adresse auf den tatsaechlichen Antwort-Port setzen
-            if addr[0] == self.ip and addr != self.peer_addr:
+            if addr != self.peer_addr:
                 self.peer_addr = addr
             pkt_type, payload = self._parse_pkt(raw)
             if pkt_type is not None:
@@ -385,6 +401,10 @@ class AnkerP2P:
             self._send_pkt(PKT_ALIVE_ACK)
 
         elif pkt_type == PKT_PUNCH:
+            # Nur die erste Antwort beantworten (Suche geht per Unicast und Broadcast raus)
+            if self._punched:
+                return
+            self._punched = True
             self._send_pkt(PKT_CLOSE)
             self._send_pkt(PKT_P2P_RDY, self.duid.pack())
 

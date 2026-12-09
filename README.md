@@ -13,7 +13,8 @@ Kleines Windows-Tray-Programm, das Druckaufträge aus einem Slicer (z. B. PrusaS
 
 - **OctoPrint-kompatible Upload-Schnittstelle** (`http://127.0.0.1:5000`): Der Slicer sendet die
   G-Code-Datei an die Bridge, die Bridge überträgt sie per P2P (UDP, LAN) an den Drucker und startet den Druck.
-- **Überwachung per MQTT**: Status, Fortschritt, Temperaturen im Dashboard (Linksklick aufs Tray-Icon).
+- **Überwachung per MQTT**: Status, Fortschritt, Temperaturen im Dashboard (Linksklick aufs Tray-Icon)
+  und als Statusseite im Geräte-Tab des Slicers bzw. im Browser.
 - **Drucksteuerung**: Pause, Fortsetzen, Abbrechen.
 - **Einstellungen** (Rechtsklick aufs Tray-Icon → Einstellungen) mit automatischem Ausfüllen:
   - *Vom Anker-Konto abrufen* – Anmeldung mit E-Mail und Passwort; holt User-ID, MQTT-Schlüssel,
@@ -40,10 +41,25 @@ pip install pyinstaller
 python -m PyInstaller --noconfirm --onefile --windowed --name M5C-Print-Bridge --icon icon.ico --add-data "icon.png;." --hidden-import pystray._win32 --collect-all Crypto bridge_tool.pyw
 ```
 
-## Slicer einrichten (Beispiel PrusaSlicer)
+## Slicer einrichten
 
-Physischen Drucker hinzufügen → Typ **OctoPrint** → Host `127.0.0.1:5000` → API-Key leer lassen
-(oder den in den Einstellungen gesetzten Wert). Danach „Senden an Drucker“ bzw. „Senden und drucken“.
+**OrcaSlicer:** Drucker bearbeiten → *Hochladen zum Druck-Host*:
+
+| Feld | Wert |
+|---|---|
+| Host-Typ | Octo/Klipper |
+| Hostname, IP oder URL | `http://127.0.0.1:5000` |
+| Gerät | `http://127.0.0.1:5000` – zeigt die Statusseite der Bridge im Tab **Gerät** |
+| API-Schlüssel | leer (oder der in den Einstellungen gesetzte Wert) |
+
+Mit „Test“ prüfen, danach **„Hochladen und Drucken“**. „Hochladen“ allein speichert die Datei nur
+in der Bridge und startet keinen Druck.
+
+**PrusaSlicer:** Physischen Drucker hinzufügen → Typ **OctoPrint** → Host `127.0.0.1:5000` →
+API-Key leer lassen. Danach „Senden und drucken“.
+
+Die Statusseite (Status, Fortschritt, Temperaturen, Pause/Fortsetzen/Stopp) ist auch im Browser
+unter `http://127.0.0.1:5000/` erreichbar.
 
 ## Hinweis zu den Nutzungsbedingungen von Anker
 
