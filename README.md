@@ -1,3 +1,5 @@
+<p align="center"><img src="icon.png" alt="M5C Print Bridge Logo" width="160"></p>
+
 # M5C Print Bridge – für AnkerMake M5C
 
 Kleines Windows-Tray-Programm, das Druckaufträge aus einem Slicer (z. B. PrusaSlicer, OrcaSlicer)
