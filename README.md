@@ -1,0 +1,78 @@
+# M5C Print Bridge – für AnkerMake M5C
+
+Kleines Windows-Tray-Programm, das Druckaufträge aus einem Slicer (z. B. PrusaSlicer, OrcaSlicer)
+**direkt im LAN** an einen AnkerMake M5C schickt und den Drucker überwacht – ohne AnkerMake/eufyMake Studio.
+
+> **Inoffizielles Projekt.** Nicht von Anker Innovations / AnkerMake / eufyMake unterstützt, geprüft
+> oder mit ihnen verbunden. „AnkerMake“ und „eufyMake“ sind Marken ihrer jeweiligen Inhaber und werden
+> hier nur beschreibend verwendet, um anzugeben, mit welchem Gerät das Programm zusammenarbeitet.
+
+## Funktionen
+
+- **OctoPrint-kompatible Upload-Schnittstelle** (`http://127.0.0.1:5000`): Der Slicer sendet die
+  G-Code-Datei an die Bridge, die Bridge überträgt sie per P2P (UDP, LAN) an den Drucker und startet den Druck.
+- **Überwachung per MQTT**: Status, Fortschritt, Temperaturen im Dashboard (Linksklick aufs Tray-Icon).
+- **Drucksteuerung**: Pause, Fortsetzen, Abbrechen.
+- **Einstellungen** (Rechtsklick aufs Tray-Icon → Einstellungen) mit automatischem Ausfüllen:
+  - *Vom Anker-Konto abrufen* – Anmeldung mit E-Mail und Passwort; holt User-ID, MQTT-Schlüssel,
+    Seriennummer, Druckername, P2P-DUID und IP. **Das Passwort wird nicht gespeichert.**
+  - *Im LAN suchen* – findet Drucker-IP und P2P-DUID per Broadcast.
+  - *Aus Studio übernehmen* – liest User-ID und Seriennummer aus einer vorhandenen Studio-Installation.
+
+## Installation
+
+**Fertige exe:** `M5C-Print-Bridge.exe` starten – keine Installation nötig. Beim ersten Start öffnet
+sich das Einstellungsfenster.
+
+**Aus dem Quellcode:**
+
+```
+pip install paho-mqtt pystray pillow pycryptodome
+python bridge_tool.pyw
+```
+
+**exe selbst bauen:**
+
+```
+pip install pyinstaller
+python -m PyInstaller --noconfirm --onefile --windowed --name M5C-Print-Bridge --icon icon.ico --add-data "icon.png;." --hidden-import pystray._win32 --collect-all Crypto bridge_tool.pyw
+```
+
+## Slicer einrichten (Beispiel PrusaSlicer)
+
+Physischen Drucker hinzufügen → Typ **OctoPrint** → Host `127.0.0.1:5000` → API-Key leer lassen
+(oder den in den Einstellungen gesetzten Wert). Danach „Senden an Drucker“ bzw. „Senden und drucken“.
+
+## Hinweis zu den Nutzungsbedingungen von Anker
+
+Die Bridge meldet sich mit **deinem eigenen** Konto an der Anker-Cloud an und spricht mit
+**deinem eigenen** Drucker – aber eben nicht über die offizielle App. Die Nutzungsbedingungen von
+Anker/eufyMake untersagen u. a. automatisierte Datenerhebung sowie Reverse Engineering („soweit nicht
+gesetzlich erlaubt“) und behalten sich vor, Konten bei Verstößen zu sperren. Ob ein privates Tool für
+das eigene Gerät darunter fällt, ist nicht geklärt.
+
+- Die Protokolle wurden zur Herstellung der Interoperabilität ermittelt (in der EU zulässig nach
+  Art. 6 der Richtlinie 2009/24/EG bzw. § 69e UrhG).
+- Die Cloud wird nur beim Abrufen der Einstellungen (Login, Geräteliste) und für MQTT genutzt,
+  der Dateitransfer läuft lokal im LAN.
+- **Nutzung auf eigenes Risiko.** Im ungünstigsten Fall kann Anker das Konto einschränken oder sperren.
+
+## Verwendete Bibliotheken
+
+| Bibliothek | Zweck | Lizenz |
+|---|---|---|
+| [paho-mqtt](https://github.com/eclipse-paho/paho.mqtt.python) | MQTT-Verbindung | EPL-2.0 / EDL-1.0 |
+| [pystray](https://github.com/moses-palmer/pystray) | Tray-Icon | LGPL-3.0 |
+| [Pillow](https://python-pillow.org) | Bilder, Icon | MIT-CMU (HPND) |
+| [pycryptodome](https://www.pycryptodome.org) | AES, ECDH | BSD-2-Clause / Public Domain |
+| [PyInstaller](https://pyinstaller.org) | exe bauen | GPL-2.0 mit Bootloader-Ausnahme |
+| Python / tkinter | Laufzeit, Oberfläche | PSF-Lizenz |
+
+## Danksagung
+
+Die Grundlagen des P2P- und MQTT-Protokolls stammen aus dem Community-Projekt
+[ankermake-m5-protocol](https://github.com/Ankermgmt/ankermake-m5-protocol) (GPL-3.0).
+
+## Lizenz
+
+GPL-3.0 – siehe [LICENSE](LICENSE).
