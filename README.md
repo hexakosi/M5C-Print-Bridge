@@ -99,7 +99,7 @@ einen `POST` mit JSON:
   "duration": "02:14:05",
   "duration_s": 8045,
   "filament_g": 72.6,
-  "bridge": "M5C Print Bridge 1.0.2"
+  "bridge": "M5C Print Bridge 1.0.3"
 }
 ```
 

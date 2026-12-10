@@ -111,7 +111,7 @@ STATUS_LABELS = {
 POPUP_WIDTH = 380
 # Anzeigename: Markennamen nur beschreibend verwenden ("für AnkerMake M5C")
 APP_NAME = "M5C Print Bridge"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 APP_TITLE = f"{APP_NAME} {APP_VERSION} für AnkerMake M5C"
 
 # Grenzen fuer manuelle Steuerung (M5C: Duese max. 300 °C, Bett max. 100 °C)
