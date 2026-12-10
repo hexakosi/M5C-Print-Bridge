@@ -133,88 +133,87 @@ mit 5 Minuten Abkühlzeit, die man jederzeit abbrechen kann.
 6. Kommt während des Countdowns ein neuer Aufruf (`mode: restart`), beginnt der Countdown von vorn.
 
 ```yaml
-# configuration.yaml oder Automatisierung im YAML-Editor
-automation:
-  - alias: "M5C – Druck beendet"
-    mode: restart          # neuer Aufruf während des Countdowns startet ihn neu
-    triggers:
-      - trigger: webhook
-        webhook_id: m5cbridge
-        allowed_methods: [POST]
-        local_only: true
-    variables:
-      minuten: 5           # Abkühlzeit bis zum Ausschalten
-      steckdose: switch.drucker_steckdose   # Steckdose/Schalter des Druckers
-      titel: >-
-        3D-Druck {{ 'fertig' if trigger.json.result == 'finished' else 'abgebrochen' }}
-      info: >-
-        {{ trigger.json.file }} – Dauer {{ trigger.json.duration }},
-        {{ trigger.json.filament_g }} g Filament.
-    actions:
-      - repeat:
-          count: "{{ minuten }}"
-          sequence:
-            - variables:
-                rest: "{{ minuten - repeat.index + 1 }}"
-                text: >-
-                  Drucker wird in {{ rest }} {{ 'Minute' if rest == 1 else 'Minuten' }}
-                  automatisch ausgeschaltet.
-            # Meldung in der HA-Oberfläche (gleiche ID = wird überschrieben)
-            - action: persistent_notification.create
+# Einstellungen → Automatisierungen → Neue Automatisierung → ⋮ → In YAML bearbeiten → einfügen
+alias: "M5C – Druck beendet"
+mode: restart          # neuer Aufruf während des Countdowns startet ihn neu
+triggers:
+  - trigger: webhook
+    webhook_id: m5cbridge
+    allowed_methods: [POST]
+    local_only: true
+variables:
+  minuten: 5           # Abkühlzeit bis zum Ausschalten
+  steckdose: switch.drucker_steckdose   # Steckdose/Schalter des Druckers
+  titel: >-
+    3D-Druck {{ 'fertig' if trigger.json.result == 'finished' else 'abgebrochen' }}
+  info: >-
+    {{ trigger.json.file }} – Dauer {{ trigger.json.duration }},
+    {{ trigger.json.filament_g }} g Filament.
+actions:
+  - repeat:
+      count: "{{ minuten }}"
+      sequence:
+        - variables:
+            rest: "{{ minuten - repeat.index + 1 }}"
+            text: >-
+              Drucker wird in {{ rest }} {{ 'Minute' if rest == 1 else 'Minuten' }}
+              automatisch ausgeschaltet.
+        # Meldung in der HA-Oberfläche (gleiche ID = wird überschrieben)
+        - action: persistent_notification.create
+          data:
+            notification_id: m5c_abschalten
+            title: "{{ titel }}"
+            message: "{{ info }}\n\n{{ text }} Zum Abbrechen diese Meldung schließen."
+        # Push aufs Handy mit Abbrechen-Knopf (entfernen, falls keine App)
+        - action: notify.mobile_app_DEIN_HANDY
+          data:
+            title: "{{ titel }}"
+            message: "{{ text }}"
+            data:
+              tag: m5c_abschalten     # ersetzt die vorige Push-Nachricht
+              alert_once: true        # Android: nur beim ersten Mal Ton/Vibration
+              actions:
+                - action: M5C_ABBRECHEN
+                  title: "Abbrechen"
+        # Eine Minute warten – oder bis abgebrochen wird
+        - wait_for_trigger:
+            - trigger: persistent_notification
+              notification_id: m5c_abschalten
+              update_type: removed
+            - trigger: event
+              event_type: mobile_app_notification_action
+              event_data:
+                action: M5C_ABBRECHEN
+          timeout: "00:01:00"
+          continue_on_timeout: true
+        - if: "{{ wait.trigger is not none }}"
+          then:
+            - action: persistent_notification.dismiss
               data:
                 notification_id: m5c_abschalten
-                title: "{{ titel }}"
-                message: "{{ info }}\n\n{{ text }} Zum Abbrechen diese Meldung schließen."
-            # Push aufs Handy mit Abbrechen-Knopf (entfernen, falls keine App)
             - action: notify.mobile_app_DEIN_HANDY
               data:
-                title: "{{ titel }}"
-                message: "{{ text }}"
+                message: clear_notification
                 data:
-                  tag: m5c_abschalten     # ersetzt die vorige Push-Nachricht
-                  alert_once: true        # Android: nur beim ersten Mal Ton/Vibration
-                  actions:
-                    - action: M5C_ABBRECHEN
-                      title: "Abbrechen"
-            # Eine Minute warten – oder bis abgebrochen wird
-            - wait_for_trigger:
-                - trigger: persistent_notification
-                  notification_id: m5c_abschalten
-                  update_type: removed
-                - trigger: event
-                  event_type: mobile_app_notification_action
-                  event_data:
-                    action: M5C_ABBRECHEN
-              timeout: "00:01:00"
-              continue_on_timeout: true
-            - if: "{{ wait.trigger is not none }}"
-              then:
-                - action: persistent_notification.dismiss
-                  data:
-                    notification_id: m5c_abschalten
-                - action: notify.mobile_app_DEIN_HANDY
-                  data:
-                    message: clear_notification
-                    data:
-                      tag: m5c_abschalten
-                - action: persistent_notification.create
-                  data:
-                    notification_id: m5c_info
-                    title: "{{ titel }}"
-                    message: "Automatisches Ausschalten abgebrochen."
-                - stop: "Abgebrochen"
-      # Countdown abgelaufen: Meldungen entfernen, Drucker ausschalten
-      - action: persistent_notification.dismiss
-        data:
-          notification_id: m5c_abschalten
-      - action: notify.mobile_app_DEIN_HANDY
-        data:
-          message: clear_notification
-          data:
-            tag: m5c_abschalten
-      - action: homeassistant.turn_off   # funktioniert für switch.*, light.*, input_boolean.* …
-        target:
-          entity_id: "{{ steckdose }}"
+                  tag: m5c_abschalten
+            - action: persistent_notification.create
+              data:
+                notification_id: m5c_info
+                title: "{{ titel }}"
+                message: "Automatisches Ausschalten abgebrochen."
+            - stop: "Abgebrochen"
+  # Countdown abgelaufen: Meldungen entfernen, Drucker ausschalten
+  - action: persistent_notification.dismiss
+    data:
+      notification_id: m5c_abschalten
+  - action: notify.mobile_app_DEIN_HANDY
+    data:
+      message: clear_notification
+      data:
+        tag: m5c_abschalten
+  - action: homeassistant.turn_off   # funktioniert für switch.*, light.*, input_boolean.* …
+    target:
+      entity_id: "{{ steckdose }}"
 ```
 
 - `notify.mobile_app_DEIN_HANDY` (3×) durch das eigene Gerät ersetzen – Name unter
