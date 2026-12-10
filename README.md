@@ -99,7 +99,7 @@ einen `POST` mit JSON:
   "duration": "02:14:05",
   "duration_s": 8045,
   "filament_g": 72.6,
-  "bridge": "M5C Print Bridge 1.0.3"
+  "bridge": "M5C Print Bridge 1.0.4"
 }
 ```
 
@@ -109,28 +109,125 @@ Fortschritt und `filament_g` der anteilige Verbrauch. Die Bridge muss beim Druck
 **Beispiel Home Assistant** – Webhook-URL in der Bridge:
 `http://homeassistant.local:8123/api/webhook/m5cbridge`
 
+<details>
+<summary>Beispielcode</summary>
+
+**Was der Beispielcode macht:** Er schaltet den Drucker nach dem Druck automatisch aus –
+mit 5 Minuten Abkühlzeit, die man jederzeit abbrechen kann.
+
+1. **Auslöser:** Die Bridge ruft nach dem Druck den Webhook `m5cbridge` auf. Nur Aufrufe aus dem
+   Heimnetz werden angenommen.
+2. **Einstellungen** stehen oben unter `variables`: Abkühlzeit (`minuten`), die Steckdose des
+   Druckers (`steckdose`) sowie Titel und Text der Meldung aus den Daten der Bridge
+   (Datei, Dauer, Filament; „fertig“ oder „abgebrochen“).
+3. **Countdown:** Jede Minute wird die Meldung überschrieben –
+   „Drucker wird in 5 … 4 … 1 Minute(n) automatisch ausgeschaltet“ – in der Home-Assistant-
+   Oberfläche unter **Benachrichtigungen** und, falls eingerichtet, als Push-Nachricht aufs Handy.
+4. **Abbrechen** ist während des Countdowns jederzeit möglich:
+   - in der Home-Assistant-Oberfläche: die Meldung schließen (✕)
+   - auf dem Handy (Home-Assistant-App): Knopf **„Abbrechen“** in der Push-Nachricht
+
+   Dann werden die Meldungen entfernt, es erscheint „Automatisches Ausschalten abgebrochen“
+   und der Drucker bleibt an.
+5. **Nach Ablauf** werden die Meldungen entfernt und die Steckdose ausgeschaltet.
+6. Kommt während des Countdowns ein neuer Aufruf (`mode: restart`), beginnt der Countdown von vorn.
+
 ```yaml
 # configuration.yaml oder Automatisierung im YAML-Editor
 automation:
   - alias: "M5C – Druck beendet"
+    mode: restart          # neuer Aufruf während des Countdowns startet ihn neu
     triggers:
       - trigger: webhook
         webhook_id: m5cbridge
         allowed_methods: [POST]
         local_only: true
+    variables:
+      minuten: 5           # Abkühlzeit bis zum Ausschalten
+      steckdose: switch.drucker_steckdose   # Steckdose/Schalter des Druckers
+      titel: >-
+        3D-Druck {{ 'fertig' if trigger.json.result == 'finished' else 'abgebrochen' }}
+      info: >-
+        {{ trigger.json.file }} – Dauer {{ trigger.json.duration }},
+        {{ trigger.json.filament_g }} g Filament.
     actions:
-      - action: notify.notify
+      - repeat:
+          count: "{{ minuten }}"
+          sequence:
+            - variables:
+                rest: "{{ minuten - repeat.index + 1 }}"
+                text: >-
+                  Drucker wird in {{ rest }} {{ 'Minute' if rest == 1 else 'Minuten' }}
+                  automatisch ausgeschaltet.
+            # Meldung in der HA-Oberfläche (gleiche ID = wird überschrieben)
+            - action: persistent_notification.create
+              data:
+                notification_id: m5c_abschalten
+                title: "{{ titel }}"
+                message: "{{ info }}\n\n{{ text }} Zum Abbrechen diese Meldung schließen."
+            # Push aufs Handy mit Abbrechen-Knopf (entfernen, falls keine App)
+            - action: notify.mobile_app_DEIN_HANDY
+              data:
+                title: "{{ titel }}"
+                message: "{{ text }}"
+                data:
+                  tag: m5c_abschalten     # ersetzt die vorige Push-Nachricht
+                  alert_once: true        # Android: nur beim ersten Mal Ton/Vibration
+                  actions:
+                    - action: M5C_ABBRECHEN
+                      title: "Abbrechen"
+            # Eine Minute warten – oder bis abgebrochen wird
+            - wait_for_trigger:
+                - trigger: persistent_notification
+                  notification_id: m5c_abschalten
+                  update_type: removed
+                - trigger: event
+                  event_type: mobile_app_notification_action
+                  event_data:
+                    action: M5C_ABBRECHEN
+              timeout: "00:01:00"
+              continue_on_timeout: true
+            - if: "{{ wait.trigger is not none }}"
+              then:
+                - action: persistent_notification.dismiss
+                  data:
+                    notification_id: m5c_abschalten
+                - action: notify.mobile_app_DEIN_HANDY
+                  data:
+                    message: clear_notification
+                    data:
+                      tag: m5c_abschalten
+                - action: persistent_notification.create
+                  data:
+                    notification_id: m5c_info
+                    title: "{{ titel }}"
+                    message: "Automatisches Ausschalten abgebrochen."
+                - stop: "Abgebrochen"
+      # Countdown abgelaufen: Meldungen entfernen, Drucker ausschalten
+      - action: persistent_notification.dismiss
         data:
-          title: >-
-            3D-Druck {{ 'fertig' if trigger.json.result == 'finished' else 'abgebrochen' }}
-          message: >-
-            {{ trigger.json.file }} – Dauer {{ trigger.json.duration }},
-            {{ trigger.json.filament_g }} g Filament
-      # Beispiel: Druckerlicht/Steckdose nach dem Druck ausschalten
-      # - action: switch.turn_off
-      #   target:
-      #     entity_id: switch.drucker_steckdose
+          notification_id: m5c_abschalten
+      - action: notify.mobile_app_DEIN_HANDY
+        data:
+          message: clear_notification
+          data:
+            tag: m5c_abschalten
+      - action: homeassistant.turn_off   # funktioniert für switch.*, light.*, input_boolean.* …
+        target:
+          entity_id: "{{ steckdose }}"
 ```
+
+- `notify.mobile_app_DEIN_HANDY` (3×) durch das eigene Gerät ersetzen – Name unter
+  Entwicklerwerkzeuge → Aktionen, „notify.mobile_app“ eingeben. Ohne App die drei Blöcke entfernen.
+- Unter `variables` bei `steckdose` die eigene Steckdose eintragen (z. B. `switch.…` oder `light.…`).
+- iPhone: statt `alert_once` im `data`-Block `push: {interruption-level: passive}` verwenden,
+  damit nicht jede Aktualisierung einen Ton auslöst.
+- Zum Testen `minuten: 2` setzen.
+
+</details>
+
+- Der Countdown startet erst nach dem 15-Sekunden-Countdown der Bridge. Startet Home Assistant
+  währenddessen neu, entfällt das Ausschalten.
 
 Die Webhook-ID wirkt wie ein Passwort: Wer sie kennt, kann die Automatisierung auslösen.
 `local_only: true` erlaubt den Aufruf nur aus dem Heimnetz.
