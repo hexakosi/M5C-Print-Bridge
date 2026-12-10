@@ -118,7 +118,8 @@ mit 5 Minuten Abkühlzeit, die man jederzeit abbrechen kann.
 1. **Auslöser:** Die Bridge ruft nach dem Druck den Webhook `m5cbridge` auf. Nur Aufrufe aus dem
    Heimnetz werden angenommen.
 2. **Einstellungen** stehen oben unter `variables`: Abkühlzeit (`minuten`), die Steckdose des
-   Druckers (`steckdose`) sowie Titel und Text der Meldung aus den Daten der Bridge
+   Druckers (`steckdose`), das Handy für Push-Nachrichten (`handy`) sowie Titel und Text der Meldung
+   aus den Daten der Bridge
    (Datei, Dauer, Filament; „fertig“ oder „abgebrochen“).
 3. **Countdown:** Jede Minute wird die Meldung überschrieben –
    „Drucker wird in 5 … 4 … 1 Minute(n) automatisch ausgeschaltet“ – in der Home-Assistant-
@@ -142,8 +143,9 @@ triggers:
     allowed_methods: [POST]
     local_only: true
 variables:
-  minuten: 5           # Abkühlzeit bis zum Ausschalten
-  steckdose: switch.drucker_steckdose   # Steckdose/Schalter des Druckers
+  minuten: 5                                 # Abkühlzeit bis zum Ausschalten
+  steckdose: switch.drucker_steckdose        # Steckdose/Schalter des Druckers
+  handy: notify.mobile_app_dein_handy        # Push aufs Handy; "" = kein Handy
   titel: >-
     3D-Druck {{ 'fertig' if trigger.json.result == 'finished' else 'abgebrochen' }}
   info: >-
@@ -164,17 +166,19 @@ actions:
             notification_id: m5c_abschalten
             title: "{{ titel }}"
             message: "{{ info }}\n\n{{ text }} Zum Abbrechen diese Meldung schließen."
-        # Push aufs Handy mit Abbrechen-Knopf (entfernen, falls keine App)
-        - action: notify.mobile_app_DEIN_HANDY
-          data:
-            title: "{{ titel }}"
-            message: "{{ text }}"
-            data:
-              tag: m5c_abschalten     # ersetzt die vorige Push-Nachricht
-              alert_once: true        # Android: nur beim ersten Mal Ton/Vibration
-              actions:
-                - action: M5C_ABBRECHEN
-                  title: "Abbrechen"
+        # Push aufs Handy mit Abbrechen-Knopf (nur wenn "handy" gesetzt ist)
+        - if: "{{ handy != '' }}"
+          then:
+            - action: "{{ handy }}"
+              data:
+                title: "{{ titel }}"
+                message: "{{ text }}"
+                data:
+                  tag: m5c_abschalten     # ersetzt die vorige Push-Nachricht
+                  alert_once: true        # Android: nur beim ersten Mal Ton/Vibration
+                  actions:
+                    - action: M5C_ABBRECHEN
+                      title: "Abbrechen"
         # Eine Minute warten – oder bis abgebrochen wird
         - wait_for_trigger:
             - trigger: persistent_notification
@@ -191,11 +195,13 @@ actions:
             - action: persistent_notification.dismiss
               data:
                 notification_id: m5c_abschalten
-            - action: notify.mobile_app_DEIN_HANDY
-              data:
-                message: clear_notification
-                data:
-                  tag: m5c_abschalten
+            - if: "{{ handy != '' }}"
+              then:
+                - action: "{{ handy }}"
+                  data:
+                    message: clear_notification
+                    data:
+                      tag: m5c_abschalten
             - action: persistent_notification.create
               data:
                 notification_id: m5c_info
@@ -206,19 +212,25 @@ actions:
   - action: persistent_notification.dismiss
     data:
       notification_id: m5c_abschalten
-  - action: notify.mobile_app_DEIN_HANDY
-    data:
-      message: clear_notification
-      data:
-        tag: m5c_abschalten
+  - if: "{{ handy != '' }}"
+    then:
+      - action: "{{ handy }}"
+        data:
+          message: clear_notification
+          data:
+            tag: m5c_abschalten
   - action: homeassistant.turn_off   # funktioniert für switch.*, light.*, input_boolean.* …
     target:
       entity_id: "{{ steckdose }}"
 ```
 
-- `notify.mobile_app_DEIN_HANDY` (3×) durch das eigene Gerät ersetzen – Name unter
-  Entwicklerwerkzeuge → Aktionen, „notify.mobile_app“ eingeben. Ohne App die drei Blöcke entfernen.
-- Unter `variables` bei `steckdose` die eigene Steckdose eintragen (z. B. `switch.…` oder `light.…`).
+Anpassen – nur oben unter `variables`:
+
+- `steckdose`: die eigene Steckdose bzw. den Schalter des Druckers (z. B. `switch.…` oder `light.…`).
+- `handy`: den Benachrichtigungsdienst des eigenen Handys – Name unter Entwicklerwerkzeuge → Aktionen,
+  „notify.mobile_app“ eingeben (z. B. `notify.mobile_app_pixel_8`). Ohne Home-Assistant-App `""`
+  eintragen – dann gibt es nur die Meldung in der Oberfläche. Steht hier ein falscher Name,
+  bricht die Automatisierung ab und schaltet nicht aus (Fehler im Trace).
 - iPhone: statt `alert_once` im `data`-Block `push: {interruption-level: passive}` verwenden,
   damit nicht jede Aktualisierung einen Ton auslöst.
 - Zum Testen `minuten: 2` setzen.
