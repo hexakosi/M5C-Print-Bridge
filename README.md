@@ -25,6 +25,18 @@ Kleines Windows-Tray-Programm, das Druckaufträge aus einem Slicer (z. B. PrusaS
   RTSP/RTMP/HLS wandelt die Bridge mit dem mitgelieferten ffmpeg um, MJPEG und MP4/WebM laufen direkt.
   Über **✂ Ausschnitt** lässt sich auf einem Standbild ein Bildbereich aufziehen –
   danach zeigt die Statusseite nur noch diesen Ausschnitt (z. B. nur das Druckbett).
+- **Achsen bewegen** (außerhalb eines Druckauftrags): Steuerkreuz-Symbol auf der Statusseite öffnet ein
+  Bedienfeld mit Weite in mm, X/Y/Z-Tasten und Home.
+- **Webhook nach Druckende** (optional): ruft nach dem Druck eine URL auf – z. B. Home Assistant,
+  mit 15-Sekunden-Countdown zum Abbrechen (siehe unten).
+- **Mit Windows starten** (Einstellungen): Autostart für den angemeldeten Benutzer.
+- **Spoolman-Anbindung** (optional): Mit eingetragener [Spoolman](https://github.com/Donkie/Spoolman)-URL
+  zeigt die Statusseite die Spule des aktuellen Drucks mit Farbe und Füllstand – und wie viel nach dem Druck
+  übrig bleibt. Die Spule wird anhand von Material, Hersteller und Farbe aus dem G-Code erkannt
+  (nur bei über die Bridge gesendeten Drucken) oder lässt sich auf der Statusseite manuell wählen.
+  Optional (Einstellungen → „Verbrauch nach jedem Druck an Spoolman melden“) bucht die Bridge nach
+  Druckende den Verbrauch laut G-Code ab – bei Abbruch anteilig. Gemeldet wird nur bei sicher zugeordneter
+  oder manuell gewählter Spule; die Bridge muss während des Druckendes laufen.
 - **Einstellungen** (Rechtsklick aufs Tray-Icon → Einstellungen) mit automatischem Ausfüllen:
   - *Vom Anker-Konto abrufen* – Anmeldung mit E-Mail und Passwort; holt User-ID, MQTT-Schlüssel,
     Seriennummer, Druckername, P2P-DUID und IP. **Das Passwort wird nicht gespeichert.**
@@ -69,6 +81,59 @@ API-Key leer lassen. Danach „Senden und drucken“.
 
 Die Statusseite (Status, Fortschritt, Temperaturen, Pause/Fortsetzen/Stopp) ist auch im Browser
 unter `http://127.0.0.1:5000/` erreichbar.
+
+## Webhook nach Druckende (z. B. Home Assistant)
+
+In den Einstellungen unter **„Webhook nach Druckende“** eine URL eintragen und **„aktiv“** anhaken.
+Endet ein Druck (fertig oder abgebrochen), erscheint ein Fenster mit 15-Sekunden-Countdown:
+**„Abbrechen“** verhindert den Aufruf, **„Jetzt aufrufen“** löst ihn sofort aus. Die Bridge sendet
+einen `POST` mit JSON:
+
+```json
+{
+  "event": "print_finished",
+  "result": "finished",
+  "printer": "AnkerMake M5C",
+  "file": "benchy.gcode",
+  "progress": 100.0,
+  "duration": "02:14:05",
+  "duration_s": 8045,
+  "filament_g": 72.6,
+  "bridge": "M5C Print Bridge 1.0.2"
+}
+```
+
+Bei einem Abbruch ist `event` = `print_cancelled`, `result` = `cancelled`, `progress` der erreichte
+Fortschritt und `filament_g` der anteilige Verbrauch. Die Bridge muss beim Druckende laufen.
+
+**Beispiel Home Assistant** – Webhook-URL in der Bridge:
+`http://homeassistant.local:8123/api/webhook/m5cbridge`
+
+```yaml
+# configuration.yaml oder Automatisierung im YAML-Editor
+automation:
+  - alias: "M5C – Druck beendet"
+    triggers:
+      - trigger: webhook
+        webhook_id: m5cbridge
+        allowed_methods: [POST]
+        local_only: true
+    actions:
+      - action: notify.notify
+        data:
+          title: >-
+            3D-Druck {{ 'fertig' if trigger.json.result == 'finished' else 'abgebrochen' }}
+          message: >-
+            {{ trigger.json.file }} – Dauer {{ trigger.json.duration }},
+            {{ trigger.json.filament_g }} g Filament
+      # Beispiel: Druckerlicht/Steckdose nach dem Druck ausschalten
+      # - action: switch.turn_off
+      #   target:
+      #     entity_id: switch.drucker_steckdose
+```
+
+Die Webhook-ID wirkt wie ein Passwort: Wer sie kennt, kann die Automatisierung auslösen.
+`local_only: true` erlaubt den Aufruf nur aus dem Heimnetz.
 
 ## Hinweis zu den Nutzungsbedingungen von Anker
 

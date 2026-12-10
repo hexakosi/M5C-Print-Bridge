@@ -19,6 +19,7 @@ import datetime
 import subprocess
 import shutil
 import urllib.parse
+import urllib.request
 from binascii import unhexlify
 from email.parser import BytesParser
 from email.policy import HTTP
@@ -68,6 +69,8 @@ CONFIG_FIELDS = [
     ("octoprint_port", "OctoPrint-Port", "5000", False),
     ("octoprint_api_key", "OctoPrint-API-Key (optional)", "", True),
     ("video_url", "Videostream-URL (optional)", "", False),
+    ("spoolman_url", "Spoolman-URL (optional)", "", False),
+    ("finish_url", "Webhook nach Druckende (optional)", "", False),
 ]
 # Pflichtwerte fuer die MQTT-Verbindung
 CONFIG_REQUIRED = ("email", "user_id", "secret_key", "printer_sn")
@@ -117,8 +120,11 @@ BED_MAX_TEMP = 100
 EXTRUDE_MIN_TEMP = 80     # Einziehen/Extrudieren erst ab dieser Duesentemperatur
 EXTRUDE_MAX_MM = 100
 EXTRUDE_FEEDRATE = 300  # mm/min (5 mm/s)
+MOVE_MAX_MM = 100       # groesste Achsbewegung je Klick
+MOVE_FEED_XY = 3000     # mm/min (50 mm/s)
+MOVE_FEED_Z = 600       # mm/min (10 mm/s)
 LOGO_WIDTH = 160      # Logo oben im Dashboard
-POPUP_HEIGHT = 930    # 640 + Logo + Filament-Steuerung
+POPUP_HEIGHT = 955    # 640 + Logo + Filament-Steuerung + Spoolman-Zeile
 
 
 # ===================== Drucker-Status =====================
@@ -362,6 +368,15 @@ class AnkerMQTT:
         """Filament bewegen: positiv = extrudieren, negativ = einziehen (relativ, M83)."""
         self.send_gcode(f"M83\nG1 E{mm:.1f} F{EXTRUDE_FEEDRATE}\nM82")
 
+    def move(self, axis, mm):
+        """Achse relativ bewegen (G91), danach wieder absolut (G90)."""
+        feed = MOVE_FEED_Z if axis == "Z" else MOVE_FEED_XY
+        self.send_gcode(f"G91\nG1 {axis}{mm:.2f} F{feed}\nG90")
+
+    def home(self):
+        """Alle Achsen referenzieren."""
+        self.send_gcode("G28")
+
     def _print_ctrl(self, value):
         """Drucksteuerung im Studio-Format; ohne userId ignoriert der Drucker den Befehl."""
         self.send_command({
@@ -474,16 +489,34 @@ h1{font-size:18px;font-weight:600;margin:6px 0 20px;color:#fff}
 .temps{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .t{font-size:26px;font-weight:600;color:#fff}.t small{font-size:13px;color:#9e9e9e;font-weight:400}
 .btns{display:flex;gap:8px}
+.ctrls{display:flex;flex-wrap:wrap;gap:12px}
+.ctrls>.card{margin-bottom:0;display:flex;flex-direction:column;justify-content:center;padding:14px}
+.ctrls>.card:first-child{flex:1 1 380px}.ctrls>.card:last-child{flex:1 1 300px}
+.ctrls button{padding:9px 6px;font-size:13px}
+.ex .icon{flex:none;width:34px;height:34px;padding:0;display:flex;align-items:center;justify-content:center;color:#bdbdbd}
+.ex .icon.on{background:#1565c0;color:#fff}
+#axes{margin-top:12px;margin-bottom:0}
+.axgrid{display:flex;gap:28px;align-items:center;justify-content:center;flex-wrap:wrap;margin-top:12px}
+.dpad{display:grid;grid-template-columns:repeat(3,64px);grid-template-rows:repeat(3,44px);gap:6px}
+.zcol{display:grid;grid-template-rows:repeat(2,44px);gap:6px;width:110px}
+.dpad button,.zcol button{padding:0;font-size:13px;white-space:nowrap}
+.dpad .hm{background:#37474f}.zcol button{background:#4e342e}.ctrls #mm{width:56px!important}
 button{flex:1;border:0;border-radius:6px;padding:10px;font-size:14px;color:#fff;background:#2a2a2a;cursor:pointer}
 button:hover{background:#333}button:disabled{opacity:.35;cursor:default}
-#stop{background:#b71c1c}#msg{color:#9e9e9e;font-size:12px;text-align:center;margin-top:8px;min-height:16px}
+#stop{background:#b71c1c}#msg{color:#9e9e9e;font-size:12px;text-align:center;margin-top:8px}#msg:empty{display:none}
 .temp{border-radius:8px;padding:6px;margin:-6px}.temp.edit{cursor:pointer}.temp.edit:hover{background:#262626}
 .temp input{width:70px;margin-top:6px}
 input{background:#121212;color:#fff;border:1px solid #333;border-radius:5px;padding:6px;font-size:14px}
 input:disabled{color:#555;border-color:#262626}
-.ex{display:flex;gap:8px;align-items:center}.ex .sub{flex:none}
+.ex{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.ex .sub{flex:none}
+.ex button{flex:1 1 90px;white-space:nowrap}.btns button{white-space:nowrap}
 #retract{background:#1565c0}#extrude{background:#2e7d32}
 .hint{color:#757575;font-size:12px;margin-top:8px}
+.spool{display:flex;gap:14px;align-items:center}.spool svg{flex:none}
+.spool .info{flex:1;min-width:0}.spool a{color:#9e9e9e}
+.sbar{height:6px;background:#333;border-radius:3px;overflow:hidden;margin:6px 0 4px}.sbar div{height:100%}
+.ssel{margin-top:10px;display:flex;gap:8px;align-items:center}.ssel select{flex:1;min-width:0}
+select{background:#121212;color:#fff;border:1px solid #333;border-radius:5px;padding:5px;font-size:13px}
 .rt{font-size:32px;font-weight:700;color:#00c853;font-variant-numeric:tabular-nums;line-height:1.1}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(84px,1fr));gap:8px;margin-top:8px}
 .st .v{color:#fff;font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
@@ -500,17 +533,29 @@ input:disabled{color:#555;border-color:#262626}
 <div class="t" id="nozzle">--</div><input id="i_nozzle" type="number" min="0" hidden></div>
 <div class="temp" id="t_bed" data-w="bed"><div class="sub">Bett</div><div class="t" id="bed">--</div>
 <input id="i_bed" type="number" min="0" hidden></div></div>
-<div class="card"><div class="ex"><span class="sub">Filament</span>
+<div class="card" id="spoolcard" hidden><div class="spool"><div id="spoolicon"></div>
+<div class="info"><div class="sub" id="spoolsrc">Spoolman</div><div class="v" id="spoolname" style="color:#fff;font-weight:600"></div>
+<div class="sbar"><div id="spoolbar"></div></div><div class="sub" id="spoolrest"></div></div></div>
+<div class="ssel"><span class="sub">Spule</span><select id="spoolsel"><option value="">Automatisch (aus G-Code)</option></select></div></div>
+</main>
+<aside><div class="card" id="video" hidden><div class="vhead"><span class="sub">Kamera <span id="vmsg"></span></span><button class="small" id="cropbtn" title="Bildausschnitt festlegen">✂ Ausschnitt</button></div>
+<div class="vbox" id="vbox"><div id="vmedia"></div><button id="play" title="Stream starten">▶</button><button id="vstop" hidden>■ Stopp</button></div>
+<div id="crop" hidden><div class="cwrap" id="cwrap"><img id="cimg" alt=""><div id="csel" hidden></div></div>
+<div class="hint" id="cmsg"></div><div class="crow"><button id="csave">Ausschnitt übernehmen</button><button id="cfull">Ganzes Bild</button><button id="ccancel">Abbrechen</button></div></div></div>
+<div class="ctrls"><div class="card"><div class="ex"><button class="icon" id="axbtn" title="Achsen bewegen"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M9 2h6v6l-3 3-3-3zM2 9h6l3 3-3 3H2zM22 9v6h-6l-3-3 3-3zM9 22v-6l3-3 3 3v6z"/></svg></button><span class="sub">Filament</span>
 <input id="mm" type="number" value="10" min="1" style="width:70px"><span class="sub">mm</span>
 <button id="retract">⬆ Einziehen</button><button id="extrude">⬇ Extrudieren</button></div>
 <div class="hint" id="hint"></div></div>
-<div class="card btns"><button id="pause">⏸ Pause</button><button id="resume">▶ Fortsetzen</button>
-<button id="stop">⏹ Stopp</button></div><div id="msg"></div>
-</main>
-<aside id="video" hidden><div class="card"><div class="vhead"><span class="sub">Kamera <span id="vmsg"></span></span><button class="small" id="cropbtn" title="Bildausschnitt festlegen">✂ Ausschnitt</button></div>
-<div class="vbox" id="vbox"><div id="vmedia"></div><button id="play" title="Stream starten">▶</button><button id="vstop" hidden>■ Stopp</button></div>
-<div id="crop" hidden><div class="cwrap" id="cwrap"><img id="cimg" alt=""><div id="csel" hidden></div></div>
-<div class="hint" id="cmsg"></div><div class="crow"><button id="csave">Ausschnitt übernehmen</button><button id="cfull">Ganzes Bild</button><button id="ccancel">Abbrechen</button></div></div></div></aside></div>
+<div class="card"><div class="btns"><button id="pause">⏸ Pause</button><button id="resume">▶ Fortsetzen</button>
+<button id="stop">⏹ Stopp</button></div><div id="msg"></div></div></div>
+<div class="card" id="axes" hidden><div class="ex"><span class="sub">Achsen bewegen · Weite</span>
+<input id="axmm" type="number" value="10" min="0.1" step="0.1" style="width:70px"><span class="sub">mm</span></div>
+<div class="axgrid"><div class="dpad">
+<span></span><button data-ax="y" data-dir="+">▲ Y+</button><span></span>
+<button data-ax="x" data-dir="-">◀ X−</button><button class="hm" id="home" title="Alle Achsen referenzieren (G28)">⌂ Home</button><button data-ax="x" data-dir="+">X+ ▶</button>
+<span></span><button data-ax="y" data-dir="-">▼ Y−</button><span></span></div>
+<div class="zcol"><button data-ax="z" data-dir="+">▲ Z hoch</button><button data-ax="z" data-dir="-">▼ Z runter</button></div></div>
+<div class="hint" id="axhint"></div><div id="axmsg" class="hint" style="text-align:center"></div></div></aside></div>
 <footer id="ver"></footer><script>
 const $=id=>document.getElementById(id);
 const COLORS={0:"#00c853",1:"#2196f3",2:"#ff9800",4:"#00c853",8:"#ff9800"};
@@ -538,8 +583,12 @@ async function refresh(){
     $("stop").disabled=!(s.connected&&s.printing);
     $("ver").textContent="Version "+s.version;
     setupVideo(s.video_url,s.video_mode,s.video_crop,s.video_aspect);
+    showSpool(s.spool);
     for(const w of ["nozzle","bed"]){$("t_"+w).classList.toggle("edit",s.manual);}
     if(!s.manual&&editing)endEdit();
+    for(const b of $("axes").querySelectorAll("button"))b.disabled=!s.manual;$("axmm").disabled=!s.manual;
+    $("axhint").textContent=!s.connected?"Keine Verbindung zum Drucker.":
+      !s.manual?"Während eines Druckauftrags gesperrt.":"Vor dem ersten Bewegen ggf. Home ausführen.";
     const ex=s.manual&&s.extrude_ok;
     $("mm").disabled=$("retract").disabled=$("extrude").disabled=!ex;
     $("hint").textContent=!s.connected?"Keine Verbindung zum Drucker.":
@@ -548,13 +597,13 @@ async function refresh(){
       "Temperatur anklicken, um eine Zieltemperatur zu setzen.";
   }catch(e){$("label").textContent="Bridge nicht erreichbar";$("dot").style.background="#f44336";}
 }
-async function send(cmd,question,value,okText){
+async function send(cmd,question,value,okText,out){
   if(question&&!confirm(question))return false;
   const q="/bridge/control?cmd="+cmd+(value!==undefined?"&value="+encodeURIComponent(value):"");
   const r=await fetch(q,{method:"POST",headers:{"X-Bridge":"1"}});
   let err="";if(!r.ok){try{err=(await r.json()).error}catch(e){err="Fehler beim Senden"}}
-  $("msg").style.color=r.ok?"#00c853":"#f44336";
-  $("msg").textContent=r.ok?(okText||"Befehl gesendet: "+cmd):err;
+  const m=$(out||"msg");m.style.color=r.ok?"#00c853":"#f44336";
+  m.textContent=r.ok?(okText||"Befehl gesendet: "+cmd):err;
   setTimeout(refresh,1000);return r.ok;
 }
 function startEdit(w){
@@ -573,8 +622,59 @@ for(const w of ["nozzle","bed"]){
       if(await send(w=="nozzle"?"set_nozzle":"set_bed",null,v,(w=="nozzle"?"Düse":"Heizbett")+": Ziel "+v+" °C gesendet."))endEdit();}
   };
 }
+$("axbtn").onclick=()=>{$("axes").hidden=!$("axes").hidden;$("axbtn").classList.toggle("on",!$("axes").hidden);};
+for(const b of document.querySelectorAll("[data-ax]"))b.onclick=()=>{
+  const d=parseFloat($("axmm").value),max=S?S.move_max:100;
+  if(!(d>0&&d<=max)){$("axmsg").style.color="#f44336";$("axmsg").textContent="Weite: 0,1 bis "+max+" mm.";return;}
+  const v=b.dataset.dir=="-"?-d:d;
+  send("move_"+b.dataset.ax,null,v,b.dataset.ax.toUpperCase()+" "+(v<0?"−":"+")+d+" mm gesendet.","axmsg");
+};
+$("home").onclick=()=>send("home","Alle Achsen referenzieren (Home)?",undefined,"Home gesendet.","axmsg");
 $("retract").onclick=()=>send("extrude",null,-Math.abs($("mm").value),Math.abs($("mm").value)+" mm werden eingezogen.");
 $("extrude").onclick=()=>send("extrude",null,Math.abs($("mm").value),Math.abs($("mm").value)+" mm werden extrudiert.");
+// --- Spoolman: Spule als Grafik (Fuellhoehe = Restmenge), Name, Fuellstand ---
+function spoolSvg(colors,pct){
+  const p=pct==null?60:Math.max(0,Math.min(100,pct)),h=12+40*p/100,y=28-h/2,w=28/colors.length;
+  let band=colors.map((c,i)=>'<rect x="'+(8+i*w)+'" y="'+y+'" width="'+(w+.3)+'" height="'+h+'" fill="'+c+'"/>').join("");
+  return '<svg width="48" height="58" viewBox="0 0 44 56"><rect x="8" y="22" width="28" height="12" fill="#555"/>'+band+
+    '<rect x="8" y="'+y+'" width="28" height="'+h+'" fill="none" stroke="#fff" stroke-opacity=".45"/>'+
+    '<rect x="2" y="1" width="6" height="54" rx="2" fill="#8a8a8a"/><rect x="36" y="1" width="6" height="54" rx="2" fill="#8a8a8a"/></svg>';
+}
+let spoolList=null,spoolKey="";
+async function loadSpools(){
+  try{spoolList=await (await fetch("/bridge/spools",{cache:"no-store"})).json();}catch(e){return;}
+  const sel=$("spoolsel"),cur=S&&S.spool?String(S.spool.manual||""):"";
+  sel.innerHTML='<option value="">Automatisch (aus G-Code)</option>'+spoolList.map(o=>'<option value="'+o.id+'">'+esc(o.label)+'</option>').join("");
+  sel.value=cur;
+}
+function showSpool(sp){
+  $("spoolcard").hidden=!sp;
+  if(!sp)return;
+  if(!spoolList||!spoolList.length)loadSpools();
+  if(document.activeElement!==$("spoolsel"))$("spoolsel").value=String(sp.manual||"");
+  const key=JSON.stringify(sp);if(key===spoolKey)return;spoolKey=key;
+  if(sp.id==null){
+    $("spoolicon").innerHTML=spoolSvg(["#444"],0);
+    $("spoolname").textContent=sp.error?sp.error:(sp.loading?"Lade Spulen …":
+      (sp.job_material?"Keine passende "+sp.job_material+"-Spule in Spoolman":"Kein Filament aus G-Code bekannt"));
+    $("spoolsrc").textContent="Spoolman";$("spoolbar").style.width="0";$("spoolrest").textContent=sp.error||sp.loading?"":"Spule unten manuell wählen.";
+    return;
+  }
+  $("spoolicon").innerHTML=spoolSvg(sp.colors,sp.pct);
+  $("spoolname").innerHTML='<a href="'+esc(sp.link)+'" target="_blank" style="color:#fff;text-decoration:none">'+esc((sp.vendor?sp.vendor+" · ":"")+sp.name)+'</a>';
+  $("spoolsrc").textContent="Spoolman · "+sp.material+" · "+(sp.source==="manuell"?"manuell gewählt":(sp.sure?"automatisch erkannt":"vermutet – bitte prüfen"))+
+    (sp.report?(sp.sure||sp.source==="manuell"?" · Verbrauch wird gemeldet":" · Verbrauch wird so nicht gemeldet"):"");
+  const pct=sp.pct==null?0:sp.pct;
+  $("spoolbar").style.width=pct+"%";$("spoolbar").style.background=pct<15?"#f44336":pct<30?"#ff9800":"#00c853";
+  let t=sp.remaining==null?"Restmenge unbekannt":sp.remaining+" g"+(sp.total?" von "+sp.total+" g":"")+(sp.pct!=null?" ("+sp.pct+" %)":"");
+  if(sp.after!=null)t+=" · nach diesem Druck ≈ "+sp.after+" g";
+  $("spoolrest").textContent=t;$("spoolrest").style.color=sp.after!=null&&sp.after<0?"#f44336":"";
+}
+$("spoolsel").onfocus=loadSpools;
+$("spoolsel").onchange=async e=>{
+  await fetch("/bridge/spool?id="+encodeURIComponent(e.target.value),{method:"POST",headers:{"X-Bridge":"1"}});
+  spoolKey="";await refresh();
+};
 let vUrl=null,vMode="",vKey="";
 function setupVideo(url,mode,crop,aspect){
   const key=url+"|"+mode+"|"+(crop||"");
@@ -647,6 +747,350 @@ $("stop").onclick=()=>send("stop","Druck wirklich abbrechen?");
 refresh();setInterval(refresh,2000);
 </script></body></html>
 """
+
+
+# ===================== Autostart & Webhook =====================
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "M5C Print Bridge"
+FINISH_DELAY_S = 15     # Countdown bis zum Aufruf der Webhook-URL
+
+
+def autostart_command():
+    """Startbefehl fuer den Autostart: die exe selbst bzw. pythonw + Skript."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{pyw if os.path.exists(pyw) else sys.executable}" "{os.path.abspath(__file__)}"'
+
+
+def autostart_enabled():
+    """True, wenn der Autostart-Eintrag (HKCU\\...\\Run) vorhanden ist."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+            winreg.QueryValueEx(key, AUTOSTART_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def set_autostart(enable):
+    """Autostart-Eintrag fuer den angemeldeten Benutzer setzen oder entfernen."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enable:
+            winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(key, AUTOSTART_NAME)
+            except FileNotFoundError:
+                pass
+
+
+def call_webhook(url, payload):
+    """Webhook per POST (JSON) aufrufen, z. B. Home Assistant /api/webhook/<id>.
+    Rueckgabe: HTTP-Statuscode; Fehler werden als OSError weitergegeben."""
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.status
+
+
+# ===================== Spoolman =====================
+SPOOLMAN_CACHE_S = 30   # Spulenliste so lange zwischenspeichern
+
+# Farbwoerter im Slicer-Profilnamen (z. B. "PETG Black") -> Hex-Farbe
+_COLOR_WORDS = {
+    "black": "000000", "schwarz": "000000", "white": "ffffff", "weiss": "ffffff", "weiß": "ffffff",
+    "red": "ff0000", "rot": "ff0000", "blue": "0000ff", "blau": "0000ff", "green": "00a000",
+    "gruen": "00a000", "grün": "00a000", "yellow": "ffff00", "gelb": "ffff00", "orange": "ff8000",
+    "grey": "808080", "gray": "808080", "grau": "808080", "silver": "c0c0c0", "silber": "c0c0c0",
+    "gold": "d4af37", "purple": "800080", "lila": "800080", "violett": "800080", "pink": "ff69b4",
+    "brown": "8b4513", "braun": "8b4513", "beige": "f5f5dc",
+}
+
+
+def _norm(text):
+    """Vergleichsform: nur Kleinbuchstaben und Ziffern."""
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+def _hex_rgb(value):
+    value = str(value or "").strip().lstrip("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", value):
+        return None
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _color_dist(a, b):
+    a, b = _hex_rgb(a), _hex_rgb(b)
+    if not a or not b:
+        return None
+    return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+
+def _spool_colors(filament):
+    """Farben einer Spoolman-Filamentsorte (einfarbig oder mehrfarbig)."""
+    raw = [filament.get("color_hex")] if filament.get("color_hex") \
+        else str(filament.get("multi_color_hexes") or "").split(",")
+    return [c.strip().lstrip("#") for c in raw if _hex_rgb(c)]
+
+
+def read_gcode_filament(path):
+    """Filamentangaben aus den Slicer-Kommentaren (Anfang und Ende der G-Code-Datei)."""
+    info = {}
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            chunks = [f.read(65536)]
+            if size > 65536:
+                f.seek(max(65536, size - 131072))
+                chunks.append(f.read())
+    except OSError:
+        return info
+    text = b"\n".join(chunks).decode("utf-8", "replace")
+    for key in ("filament_type", "filament_vendor", "filament_settings_id",
+                "filament_colour", "total filament used [g]"):
+        m = re.search(r"^;\s*" + re.escape(key) + r"\s*[=:]\s*(.+)$", text, re.M)
+        if m:
+            # Bei mehreren Filamenten durch ";" getrennt -> erstes nehmen
+            info[key] = m.group(1).strip().split(";")[0].strip().strip('"')
+    return info
+
+
+class Spoolman:
+    """Liest Spulen aus Spoolman (REST /api/v1/spool) und ordnet das Filament des
+    aktuellen Drucks zu. Netzabfragen laufen im Hintergrund, die Statusseite wartet nie."""
+
+    def __init__(self, app):
+        self.app = app
+        self._lock = threading.Lock()
+        self._spools = []
+        self._url = ""
+        self._time = 0
+        self._error = ""
+        self._loading = False
+        self._gcode_cache = {}
+        self._job = None        # laufender Druck fuer die Verbrauchsmeldung
+
+    def url(self):
+        return str(self.app.config.get("spoolman_url", "") or "").strip().rstrip("/")
+
+    def refresh(self):
+        """Beim naechsten Abruf neu laden (z. B. nach Aenderung der Einstellungen)."""
+        with self._lock:
+            self._time = 0
+
+    def spools(self):
+        """Zwischengespeicherte Spulenliste; ist sie veraltet, wird im Hintergrund nachgeladen."""
+        url = self.url()
+        if not url:
+            return []
+        with self._lock:
+            stale = self._url != url or time.time() - self._time > SPOOLMAN_CACHE_S
+            if stale and not self._loading:
+                self._loading = True
+                threading.Thread(target=self._load, args=(url,), daemon=True).start()
+            return list(self._spools) if self._url == url else []
+
+    def _load(self, url):
+        spools, err = None, ""
+        try:
+            req = urllib.request.Request(url + "/api/v1/spool?allow_archived=false",
+                                         headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                spools = [sp for sp in json.loads(resp.read()) if not sp.get("archived")]
+        except (OSError, ValueError) as e:
+            err = "Spoolman nicht erreichbar"
+            logging.warning(f"{err}: {e}")
+        with self._lock:
+            if spools is not None:
+                self._spools = spools
+            elif self._url != url:
+                self._spools = []
+            self._url, self._error, self._time, self._loading = url, err, time.time(), False
+
+    def job_filament(self):
+        """Filamentangaben aus dem G-Code des aktuellen/letzten Drucks (nur ueber die Bridge gesendete)."""
+        name = self.app.state.print_name
+        if not name:
+            return {}
+        path = os.path.join(UPLOAD_DIR, os.path.basename(name))
+        try:
+            key = (path, os.path.getmtime(path))
+        except OSError:
+            return {}
+        if key not in self._gcode_cache:
+            self._gcode_cache = {key: read_gcode_filament(path)}
+        return self._gcode_cache[key]
+
+    @staticmethod
+    def match(spools, fil):
+        """Beste Spule zum G-Code-Filament. Material muss passen; Hersteller, Farbe und
+        Namensteile erhoehen die Wertung. Rueckgabe (spule, sicher)."""
+        mat = _norm(fil.get("filament_type"))
+        if not mat:
+            return None, False
+        vendor = _norm(fil.get("filament_vendor"))
+        setting = str(fil.get("filament_settings_id", "")).lower()
+        hint = next((_COLOR_WORDS[w] for w in re.findall(r"[a-zäöüß]+", setting) if w in _COLOR_WORDS), None)
+        best, best_key, best_sure = None, None, False
+        for sp in spools:
+            f = sp.get("filament") or {}
+            smat = _norm(f.get("material"))
+            if smat == mat:
+                score = 40
+            elif smat and (smat.startswith(mat) or mat.startswith(smat)):
+                score = 20      # z. B. PLA <-> PLA+
+            else:
+                continue
+            sure = False
+            sv = _norm((f.get("vendor") or {}).get("name"))
+            if vendor and sv and min(len(vendor), len(sv)) >= 4 and (vendor in sv or sv in vendor):
+                score += 30
+                sure = True
+            colors = _spool_colors(f)
+            for ref, pts in ((hint, 20), (fil.get("filament_colour"), 10)):
+                dists = [d for d in (_color_dist(ref, c) for c in colors) if d is not None]
+                if dists and min(dists) < 80:
+                    score += pts
+            words = [w for w in re.findall(r"[a-zäöüß0-9]+", str(f.get("name", "")).lower()) if len(w) >= 3]
+            score += 10 * sum(1 for w in words if w in setting)
+            if (sp.get("remaining_weight") or 0) > 0:
+                score += 5
+            key = (score, sp.get("last_used") or "")
+            if best_key is None or key > best_key:
+                best, best_key, best_sure = sp, key, sure
+        return best, best_sure
+
+    def job_grams(self, fil=None):
+        """Filamentbedarf des Drucks in g: Slicer-Angabe aus dem G-Code, sonst Druckerwert (falls in g)."""
+        fil = self.job_filament() if fil is None else fil
+        try:
+            grams = float(fil.get("total filament used [g]", 0))
+        except ValueError:
+            grams = 0
+        st = self.app.state
+        if not grams and st.filament_unit == "g":
+            grams = float(st.filament_used or 0)
+        return grams
+
+    def report_enabled(self):
+        return bool(self.url()) and bool(self.app.config.get("spoolman_report"))
+
+    def track(self):
+        """Nach jedem MQTT-Update: laufenden Druck merken und beim Druckende den Verbrauch
+        an Spoolman melden (nur wenn in den Einstellungen aktiviert)."""
+        st = self.app.state
+        printing = st.status in (1, 2, 8)
+        if printing and st.print_name:
+            job = self._job
+            if not job or job["name"] != st.print_name:
+                job = {"name": st.print_name, "progress": 0.0, "spool": None, "label": "",
+                       "sure": False, "grams": 0.0, "mm": 0.0}
+                self._job = job
+            # Fortschritt kann am Druckende auf 0 springen -> hoechsten Wert behalten
+            job["progress"] = max(job["progress"], st.progress_pct())
+            if self.url():
+                cur = self.current() or {}
+                if cur.get("id") is not None:
+                    job["spool"] = cur["id"]
+                    job["label"] = f"{cur.get('vendor', '')} {cur.get('name', '')}".strip() or f"Spule {cur['id']}"
+                    job["sure"] = bool(cur.get("sure") or cur.get("source") == "manuell")
+            job["grams"] = self.job_grams() or job["grams"]
+            if st.filament_unit == "mm" and st.filament_used:
+                job["mm"] = float(st.filament_used)
+            return
+        if self._job and not printing:
+            job, self._job = self._job, None
+            finished = st.status == 4 or job["progress"] >= 99
+            share = 1.0 if finished else job["progress"] / 100
+            if self.report_enabled():
+                threading.Thread(target=self._report, args=(job, share, finished),
+                                 daemon=True).start()
+
+    def _report(self, job, share, finished):
+        """Verbrauch per PUT /api/v1/spool/{id}/use an Spoolman melden."""
+        what = "Druck fertig" if finished else f"Druck abgebrochen bei {share * 100:.0f} %"
+        if job["spool"] is None or not job["sure"]:
+            msg = f"Spoolman: Verbrauch nicht gemeldet ({what}) – keine sicher zugeordnete Spule. " \
+                  "Bitte die Spule auf der Statusseite wählen und in Spoolman nachtragen."
+            logging.warning(msg)
+            self.app.notify(msg)
+            return
+        if job["grams"]:
+            body, amount = {"use_weight": round(job["grams"] * share, 2)}, f"{job['grams'] * share:.1f} g"
+        elif job["mm"]:
+            body, amount = {"use_length": round(job["mm"] * share, 1)}, f"{job['mm'] * share / 1000:.2f} m"
+        else:
+            logging.warning("Spoolman: Verbrauch unbekannt, nichts gemeldet")
+            return
+        if share <= 0:
+            return
+        try:
+            req = urllib.request.Request(f"{self.url()}/api/v1/spool/{job['spool']}/use",
+                                         data=json.dumps(body).encode("utf-8"), method="PUT",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                rest = json.loads(resp.read()).get("remaining_weight")
+        except (OSError, ValueError) as e:
+            msg = f"Spoolman: Meldung fehlgeschlagen ({amount} für {job['label']}): {e}"
+            logging.error(msg)
+            self.app.notify(msg)
+            return
+        self.refresh()
+        rest_txt = f", Rest {rest:.0f} g" if isinstance(rest, (int, float)) else ""
+        msg = f"Spoolman: {amount} von {job['label']} abgebucht ({what}{rest_txt})"
+        logging.info(msg)
+        self.app.notify(msg)
+
+    def label(self, sp):
+        f = sp.get("filament") or {}
+        parts = [(f.get("vendor") or {}).get("name", ""), f.get("name", "")]
+        text = " ".join(p for p in parts if p) or f"Spule {sp.get('id')}"
+        rest = sp.get("remaining_weight")
+        extra = ", ".join(x for x in (f.get("material", ""), f"{rest:.0f} g" if rest is not None else "") if x)
+        return f"{text} ({extra})" if extra else text
+
+    def current(self):
+        """Spule fuer die Anzeige: manuell gewaehlt, sonst aus dem G-Code zugeordnet. None = kein Spoolman."""
+        url = self.url()
+        if not url:
+            return None
+        spools = self.spools()
+        with self._lock:
+            res = {"error": self._error, "loading": self._loading and not spools, "url": url}
+        sid = str(self.app.config.get("spool_id", "") or "")
+        spool, source, sure = None, "", True
+        if sid:
+            spool = next((sp for sp in spools if str(sp.get("id")) == sid), None)
+            source = "manuell"
+        fil = self.job_filament()
+        if spool is None:
+            spool, sure = self.match(spools, fil)
+            source = "automatisch" if spool else ""
+        res.update({"manual": sid, "source": source, "sure": sure, "report": self.report_enabled(),
+                    "job_material": fil.get("filament_type", "")})
+        if not spool:
+            return res
+        f = spool.get("filament") or {}
+        total = spool.get("initial_weight") or f.get("weight") or 0
+        rest = spool.get("remaining_weight")
+        st = self.app.state
+        job_g = self.job_grams(fil)
+        printing = st.status in (1, 2, 8)
+        res.update({
+            "id": spool.get("id"), "label": self.label(spool),
+            "vendor": (f.get("vendor") or {}).get("name", ""), "name": f.get("name", ""),
+            "material": f.get("material", ""),
+            "colors": ["#" + c.upper() for c in _spool_colors(f)] or ["#9E9E9E"],
+            "remaining": round(rest) if rest is not None else None,
+            "total": round(total) if total else None,
+            "pct": max(0, min(100, round(100 * rest / total))) if rest is not None and total else None,
+            "after": round(rest - job_g) if printing and rest is not None and job_g else None,
+            "link": f"{url}/spool/show/{spool.get('id')}",
+        })
+        return res
 
 
 # --- Videostream fuer die Statusseite ---
@@ -777,6 +1221,24 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
         finally:
             _video_clients.release()
 
+    def _save_spool(self):
+        """Aktive Spule manuell setzen (POST mit X-Bridge-Header); leer = automatisch."""
+        if self.headers.get("X-Bridge") != "1":
+            self._json(403, {"error": "Forbidden"})
+            return
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+        value = query.get("id", [""])[0].strip()
+        if value and not value.isdigit():
+            self._json(400, {"error": "Ungültige Spulen-ID"})
+            return
+        if value:
+            self.app.config["spool_id"] = value
+        else:
+            self.app.config.pop("spool_id", None)
+        self.app._save_config(self.app.config)
+        logging.info(f"Spule: {value or 'automatisch'}")
+        self._json(200, {"ok": True})
+
     def _save_crop(self):
         """Ausschnitt speichern (POST mit X-Bridge-Header); leerer Wert = ganzes Bild."""
         if self.headers.get("X-Bridge") != "1":
@@ -868,6 +1330,7 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             "bed": s.temp_str(s.bed_temp), "bed_target": s.temp_str(s.bed_target),
             "printer": self.app.config.get("printer_name", ""),
             "version": APP_VERSION,
+            "spool": self.app.spoolman.current(),
             "video_url": self.app.config.get("video_url", ""),
             "video_mode": video_mode(self.app.config.get("video_url", ""),
                                      self.app.config.get("video_crop")),
@@ -877,6 +1340,7 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             "ffmpeg": bool(find_ffmpeg()),
             "manual": self.app.state.connected and s.status not in (1, 2, 8) and not self.app.is_busy(),
             "extrude_ok": s.nozzle_temp >= EXTRUDE_MIN_TEMP * 100,
+            "move_max": MOVE_MAX_MM,
             "extrude_min": EXTRUDE_MIN_TEMP, "nozzle_max": NOZZLE_MAX_TEMP, "bed_max": BED_MAX_TEMP,
             "nozzle_target_raw": s.nozzle_target // 100, "bed_target_raw": s.bed_target // 100,
             # Diagnose: wohin die Bridge tatsaechlich loggt
@@ -895,6 +1359,10 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             return
         if path == "/bridge/video":
             self._stream_video()
+            return
+        if path == "/bridge/spools":
+            sm = self.app.spoolman
+            self._json(200, [{"id": sp.get("id"), "label": sm.label(sp)} for sp in sm.spools()])
             return
         if path == "/bridge/snapshot":
             self._snapshot()
@@ -917,6 +1385,9 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "Not found"})
 
     def do_POST(self):
+        if self.path.split("?")[0] == "/bridge/spool":
+            self._save_spool()
+            return
         if self.path.split("?")[0] == "/bridge/video_crop":
             self._save_crop()
             return
@@ -928,7 +1399,8 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             cmd = query.get("cmd", [""])[0]
             value = query.get("value", [None])[0]
-            if cmd not in ("pause", "resume", "stop", "set_nozzle", "set_bed", "extrude"):
+            if cmd not in ("pause", "resume", "stop", "set_nozzle", "set_bed", "extrude",
+                           "move_x", "move_y", "move_z", "home"):
                 self._json(400, {"error": "Unknown command"})
                 return
             logging.info(f"Statusseite: Befehl {cmd} {value or ''}")
@@ -976,11 +1448,12 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
 class BridgePopup:
     """Popup-Fenster im AnkerMake App-Stil."""
 
-    def __init__(self, root, state, config, on_command=None):
+    def __init__(self, root, state, config, on_command=None, spoolman=None):
         self.root = root
         self.state = state
         self.config = config
         self.on_command = on_command
+        self.spoolman = spoolman
         self.popup = None
         self._drag_data = {"x": 0, "y": 0}
         self._update_job = None
@@ -1259,6 +1732,15 @@ class BridgePopup:
         self.speed_stat = self._mini_stat(info_card, "Ende", "--", 1)
         self.filament_lbl = self._mini_stat(info_card, "Filament", "--", 2)
 
+        # Spoolman-Spule (nur sichtbar, wenn eine Spoolman-URL eingestellt ist)
+        self.spool_row = tk.Frame(info_card, bg=BG_CARD)
+        self.spool_canvas = tk.Canvas(self.spool_row, width=14, height=14, bg=BG_CARD,
+                                      highlightthickness=0)
+        self.spool_canvas.pack(side=tk.LEFT, padx=(0, 6))
+        self.spool_lbl = tk.Label(self.spool_row, text="", fg=TEXT_GRAY, bg=BG_CARD,
+                                  font=("Segoe UI", 9), anchor="w")
+        self.spool_lbl.pack(side=tk.LEFT, fill=tk.X)
+
         # --- Senden-Button ---
         btn_frame = tk.Frame(p, bg=BG_DARK, padx=pad, pady=pad)
         btn_frame.pack(fill=tk.X, side=tk.BOTTOM)
@@ -1512,6 +1994,33 @@ class BridgePopup:
 
         filament = s.filament_str() if s.filament_used > 0 else "--"
         self.filament_lbl.config(text=filament)
+        self._refresh_spool()
+
+    def _refresh_spool(self):
+        """Spoolman-Zeile: Farbe(n), Spulenname und Restmenge."""
+        sp = self.spoolman.current() if self.spoolman else None
+        if sp is None:
+            self.spool_row.grid_remove()
+            return
+        self.spool_row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        self.spool_canvas.delete("all")
+        colors = sp.get("colors") or ["#444444"]
+        width = 14 / len(colors)
+        for i, color in enumerate(colors):
+            self.spool_canvas.create_rectangle(i * width, 0, (i + 1) * width, 14,
+                                               fill=color, outline="")
+        if sp.get("id") is None:
+            text = sp.get("error") or ("Lade Spulen …" if sp.get("loading")
+                                       else "Spoolman: keine passende Spule")
+        else:
+            name = f"{sp.get('vendor', '')} {sp.get('name', '')}".strip()
+            if len(name) > 30:
+                name = name[:29] + "…"
+            rest = f" · {sp['remaining']} g" if sp.get("remaining") is not None else ""
+            pct = f" ({sp['pct']} %)" if sp.get("pct") is not None else ""
+            mark = "" if sp.get("sure") or sp.get("source") == "manuell" else " ?"
+            text = f"{name}{rest}{pct}{mark}"
+        self.spool_lbl.config(text=text)
 
     def update_from_mqtt(self):
         """Thread-sicherer Update-Trigger."""
@@ -1527,6 +2036,7 @@ class BridgeTool:
     def __init__(self):
         self.config = self._load_config()
         self.state = PrinterState()
+        self.spoolman = Spoolman(self)
         self.mqtt_client = None
         self.popup = None
         self.tray_icon = None
@@ -1627,7 +2137,20 @@ class BridgeTool:
             entry = tk.Entry(win, textvariable=var, width=46, font=("Segoe UI", 10),
                              bg=BG_CARD, fg=TEXT_WHITE, insertbackground=TEXT_WHITE,
                              relief=tk.FLAT, bd=4, show="•" if secret else "")
-            entry.grid(row=i, column=1, sticky="we", padx=(0, 20), pady=3)
+            if key == "finish_url":
+                # Feld + Haken "aktiv" in einer Zeile
+                row_frame = tk.Frame(win, bg=BG_DARK)
+                row_frame.grid(row=i, column=1, sticky="we", padx=(0, 20), pady=3)
+                entry.configure(width=38)
+                entry.pack(in_=row_frame, side=tk.LEFT, fill=tk.X, expand=True)
+                entry.lift(row_frame)  # Feld wurde vor dem Rahmen erzeugt -> nach vorn holen
+                finish_var = tk.BooleanVar(value=bool(self.config.get("finish_url_active")))
+                tk.Checkbutton(row_frame, text="aktiv", variable=finish_var, fg=TEXT_GRAY,
+                               bg=BG_DARK, selectcolor=BG_CARD, activebackground=BG_DARK,
+                               activeforeground=TEXT_WHITE, font=("Segoe UI", 9)
+                               ).pack(side=tk.LEFT, padx=(8, 0))
+            else:
+                entry.grid(row=i, column=1, sticky="we", padx=(0, 20), pady=3)
             vars_[key] = var
             if secret:
                 secret_entries.append(entry)
@@ -1645,6 +2168,19 @@ class BridgeTool:
                        activeforeground=TEXT_WHITE, font=("Segoe UI", 9)
                        ).grid(row=row, column=1, sticky="w", pady=(4, 0))
 
+        report_var = tk.BooleanVar(value=bool(self.config.get("spoolman_report")))
+        tk.Checkbutton(win, text="Verbrauch nach jedem Druck an Spoolman melden", variable=report_var,
+                       fg=TEXT_GRAY, bg=BG_DARK, selectcolor=BG_CARD, activebackground=BG_DARK,
+                       activeforeground=TEXT_WHITE, font=("Segoe UI", 9)
+                       ).grid(row=row + 1, column=1, sticky="w")
+        row += 1
+        autostart_var = tk.BooleanVar(value=autostart_enabled())
+        tk.Checkbutton(win, text="Mit Windows starten", variable=autostart_var,
+                       fg=TEXT_GRAY, bg=BG_DARK, selectcolor=BG_CARD, activebackground=BG_DARK,
+                       activeforeground=TEXT_WHITE, font=("Segoe UI", 9)
+                       ).grid(row=row + 1, column=1, sticky="w")
+        row += 1
+
         status_lbl.grid(row=row + 1, column=0, columnspan=2, sticky="w", padx=20)
         error_lbl = tk.Label(win, text="", fg=ACCENT_RED, bg=BG_DARK,
                              font=("Segoe UI", 9), wraplength=520, justify="left")
@@ -1652,10 +2188,19 @@ class BridgeTool:
 
         def save():
             new = {k: v.get().strip() for k, v in vars_.items()}
+            new["spoolman_report"] = report_var.get()
+            new["finish_url_active"] = finish_var.get()
             err = self._validate_config(new)
             if err:
                 error_lbl.configure(text=err)
                 return
+            if autostart_var.get() != autostart_enabled():
+                try:
+                    set_autostart(autostart_var.get())
+                    logging.info(f"Autostart {'aktiviert' if autostart_var.get() else 'deaktiviert'}")
+                except OSError as e:
+                    error_lbl.configure(text=f"Autostart konnte nicht geändert werden: {e}")
+                    return
             new["octoprint_port"] = int(new["octoprint_port"])
             self._apply_config(new)
             win.destroy()
@@ -1904,6 +2449,14 @@ class BridgeTool:
             return "Drucker-IP muss eine IPv4-Adresse sein (z. B. 192.168.178.10)."
         if new.get("video_url") and not re.fullmatch(r"(https?|rtsps?|rtmp)://\S+", new["video_url"]):
             return "Videostream-URL muss mit http://, https:// oder rtsp:// beginnen."
+        if new.get("spoolman_url") and not re.fullmatch(r"https?://\S+", new["spoolman_url"]):
+            return "Spoolman-URL muss mit http:// oder https:// beginnen (z. B. http://192.168.1.20:7912)."
+        if new.get("finish_url") and not re.fullmatch(r"https?://\S+", new["finish_url"]):
+            return "Webhook-URL muss mit http:// oder https:// beginnen."
+        if new.get("finish_url_active") and not new.get("finish_url"):
+            return "Zum Aktivieren des Webhooks bitte eine URL eintragen."
+        if new.get("spoolman_report") and not new.get("spoolman_url"):
+            return "Zum Melden des Verbrauchs bitte eine Spoolman-URL eintragen."
         return None
 
     def _apply_config(self, new):
@@ -1912,6 +2465,10 @@ class BridgeTool:
         # Im selben dict aendern: Popup und Server halten eine Referenz darauf
         self.config.clear()
         self.config.update(new)
+        # Manuell gewaehlte Spule gilt nur fuer dieselbe Spoolman-Instanz
+        if old.get("spoolman_url") == new.get("spoolman_url") and old.get("spool_id"):
+            self.config["spool_id"] = old["spool_id"]
+        self.spoolman.refresh()
         # Bildausschnitt gilt nur fuer dieselbe Kamera-URL
         if old.get("video_url") == new.get("video_url"):
             for key in ("video_crop", "video_aspect"):
@@ -1935,10 +2492,136 @@ class BridgeTool:
                 self.octoprint_server = None
             self._start_octoprint_server()
 
+    def _on_mqtt_update(self):
+        """MQTT-Update: Popup aktualisieren, Druck fuer die Spoolman-Meldung verfolgen."""
+        if self.popup:
+            self.popup.update_from_mqtt()
+        try:
+            self.spoolman.track()
+        except Exception as e:  # Spoolman darf MQTT nie stoeren
+            logging.error(f"Spoolman-Verfolgung: {e}")
+        try:
+            self._track_print_end()
+        except Exception as e:
+            logging.error(f"Druckende-Verfolgung: {e}")
+
+    def _track_print_end(self):
+        """Laufenden Druck merken; beim Ende (fertig oder abgebrochen) ggf. Webhook-Popup zeigen."""
+        st = self.state
+        printing = st.status in (1, 2, 8)
+        job = getattr(self, "_end_job", None)
+        if printing and st.print_name:
+            if not job or job["file"] != st.print_name:
+                job = {"file": st.print_name, "progress": 0.0, "elapsed": 0}
+                self._end_job = job
+            job["progress"] = max(job["progress"], st.progress_pct())
+            job["elapsed"] = max(job["elapsed"], int(st.print_time or 0))
+            return
+        if job and not printing:
+            self._end_job = None
+            finished = st.status == 4 or job["progress"] >= 99
+            url = str(self.config.get("finish_url", "") or "").strip()
+            if not (url and self.config.get("finish_url_active")):
+                return
+            grams = self.spoolman.job_grams() if self.spoolman else 0
+            payload = {
+                "event": "print_finished" if finished else "print_cancelled",
+                "result": "finished" if finished else "cancelled",
+                "printer": self.config.get("printer_name", ""),
+                "file": job["file"],
+                "progress": round(100.0 if finished else job["progress"], 1),
+                "duration": st.time_fmt(job["elapsed"]),
+                "duration_s": job["elapsed"],
+                "filament_g": round(grams * (1 if finished else job["progress"] / 100), 1),
+                "bridge": f"{APP_NAME} {APP_VERSION}",
+            }
+            if self.root:
+                self.root.after(0, lambda: self._show_finish_popup(url, payload))
+
+    def _show_finish_popup(self, url, payload, delay=FINISH_DELAY_S):
+        """Popup "Druck beendet" mit Countdown; danach Webhook aufrufen, Abbrechen verhindert es."""
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP_NAME} – Druck beendet")
+        win.configure(bg=BG_DARK)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        finished = payload["result"] == "finished"
+        tk.Label(win, text="Druck beendet" if finished else "Druck abgebrochen",
+                 fg=ACCENT_GREEN if finished else ACCENT_ORANGE, bg=BG_DARK,
+                 font=("Segoe UI Semibold", 14)).pack(anchor="w", padx=20, pady=(16, 2))
+        tk.Label(win, text=payload["file"], fg=TEXT_GRAY, bg=BG_DARK, font=("Segoe UI", 9),
+                 wraplength=440, justify="left").pack(anchor="w", padx=20)
+        count_lbl = tk.Label(win, text="", fg=TEXT_WHITE, bg=BG_DARK, font=("Segoe UI", 11))
+        count_lbl.pack(anchor="w", padx=20, pady=(12, 2))
+        shown = url if len(url) <= 70 else url[:67] + "…"
+        tk.Label(win, text=shown, fg=TEXT_LIGHT, bg=BG_CARD, font=("Consolas", 9),
+                 padx=8, pady=4, anchor="w").pack(fill=tk.X, padx=20)
+        btns = tk.Frame(win, bg=BG_DARK)
+        btns.pack(fill=tk.X, padx=20, pady=(14, 16))
+        state = {"left": delay, "job": None, "done": False}
+
+        def close():
+            if state["job"]:
+                win.after_cancel(state["job"])
+            state["done"] = True
+            win.destroy()
+
+        def fire():
+            if state["done"]:
+                return
+            close()
+
+            def work():
+                try:
+                    code = call_webhook(url, payload)
+                    logging.info(f"Webhook nach Druckende aufgerufen: HTTP {code}")
+                    self.notify(f"Webhook aufgerufen (HTTP {code})")
+                except (OSError, ValueError) as e:
+                    logging.error(f"Webhook fehlgeschlagen: {e}")
+                    self.notify(f"Webhook fehlgeschlagen: {e}")
+            threading.Thread(target=work, daemon=True).start()
+
+        def cancel():
+            logging.info("Webhook nach Druckende abgebrochen")
+            close()
+
+        def tick():
+            if state["left"] <= 0:
+                fire()
+                return
+            count_lbl.configure(text=f"Rufe in {state['left']} Sekunden folgenden Link auf:")
+            state["left"] -= 1
+            state["job"] = win.after(1000, tick)
+
+        tk.Button(btns, text="Abbrechen", command=cancel, bg=BG_CARD, fg=TEXT_LIGHT,
+                  font=("Segoe UI", 10), relief=tk.FLAT, cursor="hand2",
+                  padx=14, pady=4).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Button(btns, text="Jetzt aufrufen", command=fire, bg=ACCENT_GREEN, fg=TEXT_WHITE,
+                  font=("Segoe UI Semibold", 10), relief=tk.FLAT, cursor="hand2",
+                  padx=14, pady=4).pack(side=tk.RIGHT)
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        win.bind("<Escape>", lambda e: cancel())
+        tick()
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - win.winfo_width()) // 2
+        y = (win.winfo_screenheight() - win.winfo_height()) // 3
+        win.geometry(f"+{x}+{y}")
+        win.lift()
+        win.focus_force()
+        return win
+
+    def notify(self, text):
+        """Tray-Benachrichtigung (falls das Tray-Icon laeuft)."""
+        if self.tray_icon:
+            try:
+                self.tray_icon.notify(text[:250], APP_NAME)
+            except Exception:
+                pass
+
     def _start_mqtt(self):
         self.mqtt_client = AnkerMQTT(
             self.config, self.state,
-            on_update=lambda: self.popup.update_from_mqtt() if self.popup else None
+            on_update=self._on_mqtt_update
         )
         self.mqtt_client.start()
 
@@ -1973,24 +2656,30 @@ class BridgeTool:
             self.mqtt_client.print_stop()
         elif cmd == "send_file" and arg:
             threading.Thread(target=self._send_file, args=(arg,), daemon=True).start()
-        elif cmd in ("set_nozzle", "set_bed", "extrude"):
+        elif cmd in ("set_nozzle", "set_bed", "extrude", "move_x", "move_y", "move_z", "home"):
             err = self.manual_control_error(cmd, arg)
             if err:
                 logging.warning(f"Befehl {cmd} {arg} abgelehnt: {err}")
                 return err
             if cmd == "extrude":
                 self.mqtt_client.extrude(float(arg))
+            elif cmd.startswith("move_"):
+                self.mqtt_client.move(cmd[-1].upper(), float(arg))
+            elif cmd == "home":
+                self.mqtt_client.home()
             else:
                 self.mqtt_client.set_temperature("nozzle" if cmd == "set_nozzle" else "bed", arg)
         return None
 
     def manual_control_error(self, cmd, value):
-        """Prueft Temperatur-/Extrusionsbefehle. Rueckgabe: Fehlertext oder None."""
+        """Prueft Temperatur-, Extrusions- und Achsbefehle. Rueckgabe: Fehlertext oder None."""
         s = self.state
         if not self.mqtt_client or not s.connected:
             return "Keine Verbindung zum Drucker."
         if self.is_busy() or s.status in (1, 2, 8):
             return "Während eines Druckauftrags nicht möglich."
+        if cmd == "home":
+            return None
         try:
             value = float(value)
         except (TypeError, ValueError):
@@ -1999,6 +2688,8 @@ class BridgeTool:
             return f"Düse: 0 bis {NOZZLE_MAX_TEMP} °C."
         if cmd == "set_bed" and not 0 <= value <= BED_MAX_TEMP:
             return f"Heizbett: 0 bis {BED_MAX_TEMP} °C."
+        if cmd in ("move_x", "move_y", "move_z") and not 0 < abs(value) <= MOVE_MAX_MM:
+            return f"Weite: 0,1 bis {MOVE_MAX_MM} mm."
         if cmd == "extrude":
             if not 0 < abs(value) <= EXTRUDE_MAX_MM:
                 return f"Länge: 1 bis {EXTRUDE_MAX_MM} mm."
@@ -2098,7 +2789,7 @@ class BridgeTool:
         self.root.iconphoto(True, self._window_icon)
 
         self.popup = BridgePopup(self.root, self.state, self.config,
-                                  on_command=self._handle_command)
+                                  on_command=self._handle_command, spoolman=self.spoolman)
 
         # Unvollstaendige Config: Einstellungen oeffnen statt MQTT zu starten
         if self._config_complete():
