@@ -6,6 +6,7 @@ import threading
 import socket
 import tkinter as tk
 import tkinter.filedialog as filedialog
+import tkinter.messagebox
 import json
 import ssl
 import os
@@ -65,7 +66,7 @@ CONFIG_FIELDS = [
     ("printer_ip", "Drucker-IP (LAN)", "", False),
     ("p2p_duid", "P2P-DUID", "", False),
     ("user_name", "Absendername", "bridge", False),
-    ("octoprint_host", "OctoPrint-Adresse", "127.0.0.1", False),
+    ("octoprint_host", "OctoPrint-Endpunkt", "127.0.0.1", False),
     ("octoprint_port", "OctoPrint-Port", "5000", False),
     ("octoprint_api_key", "OctoPrint-API-Key (optional)", "", True),
     ("video_url", "Videostream-URL (optional)", "", False),
@@ -111,7 +112,7 @@ STATUS_LABELS = {
 POPUP_WIDTH = 380
 # Anzeigename: Markennamen nur beschreibend verwenden ("für AnkerMake M5C")
 APP_NAME = "M5C Print Bridge"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.6"
 APP_TITLE = f"{APP_NAME} {APP_VERSION} für AnkerMake M5C"
 
 # Grenzen fuer manuelle Steuerung (M5C: Duese max. 300 °C, Bett max. 100 °C)
@@ -120,10 +121,12 @@ BED_MAX_TEMP = 100
 EXTRUDE_MIN_TEMP = 80     # Einziehen/Extrudieren erst ab dieser Duesentemperatur
 EXTRUDE_MAX_MM = 100
 EXTRUDE_FEEDRATE = 300  # mm/min (5 mm/s)
+HOME_TIMEOUT_S = 120    # max. Wartezeit auf das Ende der Referenzfahrt
 MOVE_MAX_MM = 100       # groesste Achsbewegung je Klick
 MOVE_FEED_XY = 3000     # mm/min (50 mm/s)
 MOVE_FEED_Z = 600       # mm/min (10 mm/s)
 LOGO_WIDTH = 160      # Logo oben im Dashboard
+CAMERA_MAX_W = 960    # max. Breite des Kamera-Fensters im Tray (Bild wird verkleinert)
 POPUP_HEIGHT = 955    # 640 + Logo + Filament-Steuerung + Spoolman-Zeile
 
 
@@ -135,6 +138,9 @@ class PrinterState:
     def __init__(self):
         self.connected = False
         self.status = 0
+        # X/Y bewegt die Firmware nur nach einer Referenzfahrt ("echo:Home X First")
+        self.xy_homed = False
+        self.homing = False
         self.nozzle_temp = 0
         self.nozzle_target = 0
         self.bed_temp = 0
@@ -298,6 +304,9 @@ class AnkerMQTT:
         self.client = None
         self._running = False
         self._mqtt_connected = False
+        self._gcode_lock = threading.Lock()      # G-Code-Zeilen nacheinander senden
+        self._gcode_reply = threading.Event()    # Antwort (commandType 1043) des Druckers
+        self._gcode_reply_text = ""              # resData der letzten 1043-Antwort
 
     def start(self):
         self._running = True
@@ -355,10 +364,26 @@ class AnkerMQTT:
     def print_stop(self):
         self._print_ctrl(4)
 
-    def send_gcode(self, gcode):
-        """G-Code per MQTT ausfuehren (wie Studio DeviceObject::setGcodeCmd)."""
-        logging.info(f"G-Code senden: {gcode!r}")
-        self.send_command({"commandType": 1043, "cmdData": gcode, "cmdLen": len(gcode)})
+    def send_gcode(self, gcode, timeout=5):
+        """G-Code per MQTT ausfuehren (commandType 1043).
+
+        Der Drucker fuehrt pro Befehl nur die erste Zeile aus (Antwort enthielt bei
+        "G91 / G1 Z10 / G90" nur ein "ok"). Deshalb jede Zeile einzeln senden und vor der
+        naechsten auf die Antwort warten, damit die Reihenfolge stimmt.
+        """
+        lines = [ln.strip() for ln in gcode.splitlines() if ln.strip()]
+        logging.info(f"G-Code senden: {lines!r}")
+        replies = []   # Antworttexte des Druckers, je Zeile
+        with self._gcode_lock:
+            for line in lines:
+                self._gcode_reply.clear()
+                self._gcode_reply_text = ""
+                if not self.send_command({"commandType": 1043, "cmdData": line, "cmdLen": len(line)}):
+                    return None
+                if not self._gcode_reply.wait(timeout=timeout):
+                    logging.warning(f"Keine Antwort auf G-Code {line!r} – sende trotzdem weiter")
+                replies.append(self._gcode_reply_text)
+        return replies
 
     def set_temperature(self, which, celsius):
         """Zieltemperatur setzen: which = "nozzle" oder "bed"."""
@@ -369,13 +394,33 @@ class AnkerMQTT:
         self.send_gcode(f"M83\nG1 E{mm:.1f} F{EXTRUDE_FEEDRATE}\nM82")
 
     def move(self, axis, mm):
-        """Achse relativ bewegen (G91), danach wieder absolut (G90)."""
+        """Achse relativ bewegen (G91), danach wieder absolut (G90).
+        Rueckgabe: Fehlertext oder None. Ist die Achse nicht referenziert, verweigert die
+        Firmware die Bewegung und antwortet "echo:Home X First" (bzw. Y)."""
         feed = MOVE_FEED_Z if axis == "Z" else MOVE_FEED_XY
-        self.send_gcode(f"G91\nG1 {axis}{mm:.2f} F{feed}\nG90")
+        replies = self.send_gcode(f"G91\nG1 {axis}{mm:.2f} F{feed}\nG90")
+        if replies is None:
+            return "Befehl konnte nicht gesendet werden (MQTT)."
+        if any("echo:Home" in r for r in replies):
+            self.state.xy_homed = False
+            return f"{axis}-Achse ist nicht referenziert – bitte zuerst „Home“ drücken."
+        return None
 
     def home(self):
-        """Alle Achsen referenzieren."""
-        self.send_gcode("G28")
+        """Alle Achsen referenzieren; X/Y erst freigeben, wenn die Fahrt abgeschlossen ist.
+        M400 wartet in der Firmware, bis alle Bewegungen fertig sind – seine Antwort
+        markiert das Ende der Referenzfahrt."""
+        self.state.homing = True
+        self.state.xy_homed = False
+        try:
+            replies = self.send_gcode("G28\nM400", timeout=HOME_TIMEOUT_S)
+            if replies is None:
+                logging.warning("Home: Befehl konnte nicht gesendet werden")
+                return
+            self.state.xy_homed = True
+            logging.info("Home abgeschlossen – X/Y freigegeben")
+        finally:
+            self.state.homing = False
 
     def _print_ctrl(self, value):
         """Drucksteuerung im Studio-Format; ohne userId ignoriert der Drucker den Befehl."""
@@ -408,6 +453,7 @@ class AnkerMQTT:
     def _on_disconnect(self, client, userdata, flags, rc, properties=None):
         self._mqtt_connected = False
         self.state.connected = False
+        self.state.xy_homed = False
         if self.on_update:
             self.on_update()
 
@@ -418,9 +464,16 @@ class AnkerMQTT:
         if "reply" in msg.topic:
             logging.debug(f"MQTT reply: {data}")
         items = data if isinstance(data, list) else [data]
+        if "reply" in msg.topic and any(isinstance(i, dict) and i.get("commandType") == 1043
+                                        for i in items):
+            self._gcode_reply_text = next((str(i.get("resData", "")) for i in items
+                                           if isinstance(i, dict) and i.get("commandType") == 1043), "")
+            self._gcode_reply.set()
         for item in items:
             if isinstance(item, dict) and "commandType" in item:
                 self.state.update(item["commandType"], item)
+        if self.state.status in (1, 2, 8):
+            self.state.xy_homed = False
         if self.on_update:
             self.on_update()
 
@@ -524,6 +577,8 @@ select{background:#121212;color:#fff;border:1px solid #333;border-radius:5px;pad
 <header><img src="/bridge/logo.png" alt=""><h1>{{APP_NAME}}</h1></header>
 <div class="card"><div class="row"><div class="dot" id="dot"></div>
 <div><div class="big" id="label">Verbinde …</div><div class="sub" id="sub"></div></div></div></div>
+<div class="card row" id="shutdown" hidden style="border:1px solid #ff9800;color:#ff9800;font-size:14px;justify-content:space-between">
+<span style="display:flex;align-items:center;gap:8px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" style="flex:none"><path d="M12 3v8"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg>PC wird nach dem laufenden Druck heruntergefahren</span><button class="small" id="shutoff">Aufheben</button></div>
 <div class="card" id="job" hidden><div class="sub" id="name"></div>
 <div class="row" style="justify-content:space-between;align-items:flex-end;margin-top:10px">
 <div><div class="rt" id="remain"></div><div class="sub" style="color:#00c853">Restzeit</div></div>
@@ -567,6 +622,7 @@ async function refresh(){
     const s=await (await fetch("/bridge/status",{cache:"no-store"})).json();S=s;
     $("label").textContent=s.connected?s.label:"Keine Verbindung zum Drucker";
     $("sub").textContent=s.connected?(s.printing?(s.printer||""):s.sub):"MQTT nicht verbunden";
+    $("shutdown").hidden=!s.shutdown_armed;
     $("dot").style.background=s.connected?(COLORS[s.status]||"#9e9e9e"):"#f44336";
     $("job").hidden=!s.printing;
     $("name").textContent=s.name||"";
@@ -586,9 +642,16 @@ async function refresh(){
     showSpool(s.spool);
     for(const w of ["nozzle","bed"]){$("t_"+w).classList.toggle("edit",s.manual);}
     if(!s.manual&&editing)endEdit();
-    for(const b of $("axes").querySelectorAll("button"))b.disabled=!s.manual;$("axmm").disabled=!s.manual;
+    for(const b of $("axes").querySelectorAll("button")){
+      const xy=b.dataset.ax=="x"||b.dataset.ax=="y";
+      b.disabled=!s.manual||s.homing||(xy&&!s.xy_homed);
+    }
+    $("axmm").disabled=!s.manual;
     $("axhint").textContent=!s.connected?"Keine Verbindung zum Drucker.":
-      !s.manual?"Während eines Druckauftrags gesperrt.":"Vor dem ersten Bewegen ggf. Home ausführen.";
+      !s.manual?"Während eines Druckauftrags gesperrt.":
+      s.homing?"Referenzfahrt läuft …":
+      !s.xy_homed?"X und Y sind gesperrt, bis „Home“ ausgeführt wurde – ohne Referenzfahrt verweigert der Drucker diese Achsen. Z ist frei.":
+      "Achsen referenziert.";
     const ex=s.manual&&s.extrude_ok;
     $("mm").disabled=$("retract").disabled=$("extrude").disabled=!ex;
     $("hint").textContent=!s.connected?"Keine Verbindung zum Drucker.":
@@ -622,6 +685,10 @@ for(const w of ["nozzle","bed"]){
       if(await send(w=="nozzle"?"set_nozzle":"set_bed",null,v,(w=="nozzle"?"Düse":"Heizbett")+": Ziel "+v+" °C gesendet."))endEdit();}
   };
 }
+$("shutoff").onclick=async()=>{
+  const r=await fetch("/bridge/shutdown?value=off",{method:"POST",headers:{"X-Bridge":"1"}});
+  if(r.ok)await refresh();
+};
 $("axbtn").onclick=()=>{$("axes").hidden=!$("axes").hidden;$("axbtn").classList.toggle("on",!$("axes").hidden);};
 for(const b of document.querySelectorAll("[data-ax]"))b.onclick=()=>{
   const d=parseFloat($("axmm").value),max=S?S.move_max:100;
@@ -629,7 +696,7 @@ for(const b of document.querySelectorAll("[data-ax]"))b.onclick=()=>{
   const v=b.dataset.dir=="-"?-d:d;
   send("move_"+b.dataset.ax,null,v,b.dataset.ax.toUpperCase()+" "+(v<0?"−":"+")+d+" mm gesendet.","axmsg");
 };
-$("home").onclick=()=>send("home","Alle Achsen referenzieren (Home)?",undefined,"Home gesendet.","axmsg");
+$("home").onclick=()=>send("home","Alle Achsen referenzieren (Home)?",undefined,"Referenzfahrt gestartet.","axmsg");
 $("retract").onclick=()=>send("extrude",null,-Math.abs($("mm").value),Math.abs($("mm").value)+" mm werden eingezogen.");
 $("extrude").onclick=()=>send("extrude",null,Math.abs($("mm").value),Math.abs($("mm").value)+" mm werden extrudiert.");
 // --- Spoolman: Spule als Grafik (Fuellhoehe = Restmenge), Name, Fuellstand ---
@@ -752,7 +819,10 @@ refresh();setInterval(refresh,2000);
 # ===================== Autostart & Webhook =====================
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_NAME = "M5C Print Bridge"
+SEND_TEXT = "An Drucker senden"
+SEND_LOCKED_TEXT = "Senden nicht möglich – Druck läuft"
 FINISH_DELAY_S = 15     # Countdown bis zum Aufruf der Webhook-URL
+SHUTDOWN_DELAY_S = 60   # Countdown bis zum harten Herunterfahren nach Druckende
 
 
 def autostart_command():
@@ -785,6 +855,28 @@ def set_autostart(enable):
                 winreg.DeleteValue(key, AUTOSTART_NAME)
             except FileNotFoundError:
                 pass
+
+
+def refresh_autostart():
+    """Aktiven Autostart auf die laufende exe umstellen (z. B. nach Update mit neuem
+    Dateinamen); nur in der exe, damit Testlaeufe als Skript den Eintrag nicht aendern."""
+    if not getattr(sys, "frozen", False) or not autostart_enabled():
+        return
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+            current = winreg.QueryValueEx(key, AUTOSTART_NAME)[0]
+        if current != autostart_command():
+            set_autostart(True)
+            logging.info(f"Autostart aktualisiert: {current} -> {autostart_command()}")
+    except OSError as e:
+        logging.warning(f"Autostart konnte nicht aktualisiert werden: {e}")
+
+
+def shutdown_pc():
+    """PC sofort hart herunterfahren (/f: Programme ohne Rueckfrage schliessen)."""
+    subprocess.run(["shutdown", "/s", "/f", "/t", "0"], check=True,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def call_webhook(url, payload):
@@ -1341,6 +1433,8 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             "manual": self.app.state.connected and s.status not in (1, 2, 8) and not self.app.is_busy(),
             "extrude_ok": s.nozzle_temp >= EXTRUDE_MIN_TEMP * 100,
             "move_max": MOVE_MAX_MM,
+            "xy_homed": s.xy_homed, "homing": s.homing,
+            "shutdown_armed": bool(getattr(self.app, "shutdown_armed", False)),
             "extrude_min": EXTRUDE_MIN_TEMP, "nozzle_max": NOZZLE_MAX_TEMP, "bed_max": BED_MAX_TEMP,
             "nozzle_target_raw": s.nozzle_target // 100, "bed_target_raw": s.bed_target // 100,
             # Diagnose: wohin die Bridge tatsaechlich loggt
@@ -1385,6 +1479,21 @@ class OctoPrintHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "Not found"})
 
     def do_POST(self):
+        if self.path.split("?")[0] == "/bridge/shutdown":
+            # Nur Aufheben ist ueber die Statusseite moeglich, Aktivieren nur in den Einstellungen
+            if self.headers.get("X-Bridge") != "1":
+                self._json(403, {"error": "Forbidden"})
+                return
+            if "value=off" not in self.path:
+                self._json(400, {"error": "Only value=off is supported"})
+                return
+            if getattr(self.app, "shutdown_armed", False):
+                self.app.shutdown_armed = False
+                logging.info("Statusseite: Herunterfahren nach Druck aufgehoben")
+                if self.app.popup:
+                    self.app.popup.update_from_mqtt()
+            self._json(200, {"ok": True})
+            return
         if self.path.split("?")[0] == "/bridge/spool":
             self._save_spool()
             return
@@ -1457,6 +1566,10 @@ class BridgePopup:
         self.popup = None
         self._drag_data = {"x": 0, "y": 0}
         self._update_job = None
+        self.shutdown_info = None   # Callable: Herunterfahren nach Druck aktiv?
+        self._axes_win = None       # Zusatzfenster "Achsen bewegen"
+        self._cam_win = None        # Zusatzfenster "Kamera"
+        self._icons = {}            # PhotoImages der Icons (Referenzen halten)
 
     def toggle(self):
         if self.popup and self.popup.winfo_exists():
@@ -1548,8 +1661,15 @@ class BridgePopup:
 
         # Druckername
         name = self.config.get("printer_name", "AnkerMake M5C")
-        tk.Label(content, text=name, fg=TEXT_WHITE, bg=BG_DARK,
-                 font=("Segoe UI Semibold", 13), anchor="w").pack(fill=tk.X)
+        name_row = tk.Frame(content, bg=BG_DARK)
+        name_row.pack(fill=tk.X)
+        tk.Label(name_row, text=name, fg=TEXT_WHITE, bg=BG_DARK,
+                 font=("Segoe UI Semibold", 13), anchor="w").pack(side=tk.LEFT, fill=tk.X)
+        # Kamera-Icon: nur sichtbar, wenn eine Videostream-URL eingerichtet ist (siehe _refresh)
+        self._icons["cam"] = self._make_icon("camera", TEXT_LIGHT, BG_DARK, 22)
+        self.cam_btn = tk.Label(name_row, image=self._icons["cam"], bg=BG_DARK, cursor="hand2")
+        self.cam_btn.bind("<Button-1>", lambda e: self._open_camera())
+        self._cam_shown = False
 
         tk.Frame(content, bg=BORDER_COLOR, height=1).pack(fill=tk.X, pady=(6, 10))
 
@@ -1627,6 +1747,11 @@ class BridgePopup:
         ex_card.pack(fill=tk.X)
         ex_row = tk.Frame(ex_card, bg=BG_CARD)
         ex_row.pack(fill=tk.X)
+        self._icons["dpad"] = self._make_icon("dpad", TEXT_LIGHT, BG_CARD, 18)
+        axes_btn = tk.Label(ex_row, image=self._icons["dpad"], bg=BG_CARD_HOVER, cursor="hand2",
+                            padx=5, pady=4)
+        axes_btn.pack(side=tk.LEFT, padx=(0, 8))
+        axes_btn.bind("<Button-1>", lambda e: self._open_axes())
         tk.Label(ex_row, text="Filament", fg=TEXT_GRAY, bg=BG_CARD,
                  font=("Segoe UI", 10)).pack(side=tk.LEFT)
         self.extrude_var = tk.StringVar(value="10")
@@ -1745,7 +1870,7 @@ class BridgePopup:
         btn_frame = tk.Frame(p, bg=BG_DARK, padx=pad, pady=pad)
         btn_frame.pack(fill=tk.X, side=tk.BOTTOM)
 
-        self.send_btn = tk.Label(btn_frame, text="An Drucker senden", fg=TEXT_WHITE,
+        self.send_btn = tk.Label(btn_frame, text=SEND_TEXT, fg=TEXT_WHITE,
                                   bg=ACCENT_GREEN, font=("Segoe UI Semibold", 12),
                                   cursor="hand2", pady=10, anchor="center")
         self.send_btn.pack(fill=tk.X)
@@ -1782,6 +1907,247 @@ class BridgePopup:
     def _manual_allowed(self):
         s = self.state
         return s.connected and s.status not in (1, 2, 8)
+
+    # ---------- Icons ----------
+    @staticmethod
+    def _make_icon(kind, color, bg, size=20):
+        """Icon mit PIL zeichnen (4-fach ueberabgetastet, 24er-Raster wie die SVGs der Statusseite)."""
+        big = size * 4
+        k = big / 24
+        img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        if kind == "dpad":   # Steuerkreuz
+            for poly in ([(9, 2), (15, 2), (15, 8), (12, 11), (9, 8)],
+                         [(2, 9), (8, 9), (11, 12), (8, 15), (2, 15)],
+                         [(22, 9), (22, 15), (16, 15), (13, 12), (16, 9)],
+                         [(9, 22), (9, 16), (12, 13), (15, 16), (15, 22)]):
+                d.polygon([(x * k, y * k) for x, y in poly], fill=color)
+        else:                # Kamera: Gehaeuse, Sucher-Buckel, Objektiv
+            d.rounded_rectangle([2 * k, 7 * k, 22 * k, 20 * k], radius=3 * k, fill=color)
+            d.rounded_rectangle([8 * k, 4 * k, 16 * k, 8 * k], radius=1 * k, fill=color)
+            d.ellipse([7.5 * k, 9 * k, 16.5 * k, 18 * k], fill=bg)
+            d.ellipse([10 * k, 11.5 * k, 14 * k, 15.5 * k], fill=color)
+        return ImageTk.PhotoImage(img.resize((size, size), Image.LANCZOS))
+
+    def _place_beside(self, win):
+        """Zusatzfenster links neben das Tray-Popup setzen (bzw. mittig, wenn es zu ist)."""
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        if self.popup and self.popup.winfo_exists():
+            x = max(0, self.popup.winfo_rootx() - w - 16)
+            y = max(0, self.popup.winfo_rooty() + 40)
+        else:
+            x = (win.winfo_screenwidth() - w) // 2
+            y = (win.winfo_screenheight() - h) // 2
+        win.geometry(f"+{x}+{y}")
+
+    # ---------- Zusatzfenster: Achsen bewegen ----------
+    def _open_axes(self):
+        """Achsen-Steuerung wie das Achsen-Panel der Statusseite, als eigenes Fenster."""
+        if self._axes_win and self._axes_win.winfo_exists():
+            self._axes_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP_NAME} – Achsen bewegen")
+        win.configure(bg=BG_DARK)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        self._axes_win = win
+        body = tk.Frame(win, bg=BG_DARK, padx=16, pady=14)
+        body.pack(fill=tk.BOTH)
+
+        top = tk.Frame(body, bg=BG_DARK)
+        top.pack(fill=tk.X)
+        tk.Label(top, text="Weite", fg=TEXT_GRAY, bg=BG_DARK, font=("Segoe UI", 10)).pack(side=tk.LEFT)
+        self.axes_var = tk.StringVar(value="10")
+        tk.Entry(top, textvariable=self.axes_var, width=6, font=("Segoe UI", 10), bg=BG_CARD,
+                 fg=TEXT_WHITE, insertbackground=TEXT_WHITE, relief=tk.FLAT, bd=3,
+                 justify="right").pack(side=tk.LEFT, padx=(8, 4))
+        tk.Label(top, text="mm", fg=TEXT_GRAY, bg=BG_DARK, font=("Segoe UI", 10)).pack(side=tk.LEFT)
+
+        pad = tk.Frame(body, bg=BG_DARK)
+        pad.pack(pady=(12, 0))
+        grid = tk.Frame(pad, bg=BG_DARK)
+        grid.pack(side=tk.LEFT)
+        self._axes_btns = {}
+
+        def button(parent, key, text, cmd, sign):
+            b = tk.Label(parent, text=text, font=("Segoe UI Semibold", 10), width=8, pady=8)
+            b.bind("<Button-1>", lambda e: self._axes_click(key, cmd, sign))
+            self._axes_btns[key] = b
+            return b
+
+        button(grid, "y+", "▲ Y+", "move_y", 1).grid(row=0, column=1, padx=3, pady=3)
+        button(grid, "x-", "◀ X−", "move_x", -1).grid(row=1, column=0, padx=3, pady=3)
+        button(grid, "home", "⌂ Home", "home", 0).grid(row=1, column=1, padx=3, pady=3)
+        button(grid, "x+", "X+ ▶", "move_x", 1).grid(row=1, column=2, padx=3, pady=3)
+        button(grid, "y-", "▼ Y−", "move_y", -1).grid(row=2, column=1, padx=3, pady=3)
+        zcol = tk.Frame(pad, bg=BG_DARK)
+        zcol.pack(side=tk.LEFT, padx=(14, 0))
+        button(zcol, "z+", "▲ Z hoch", "move_z", 1).pack(pady=3)
+        button(zcol, "z-", "▼ Z runter", "move_z", -1).pack(pady=3)
+
+        self.axes_hint = tk.Label(body, text="", fg=TEXT_GRAY, bg=BG_DARK, font=("Segoe UI", 9),
+                                  wraplength=330, justify="left", anchor="w")
+        self.axes_hint.pack(fill=tk.X, pady=(12, 0))
+        self.axes_msg = tk.Label(body, text="", fg=TEXT_GRAY, bg=BG_DARK, font=("Segoe UI", 9),
+                                 wraplength=330, justify="left", anchor="w")
+        self.axes_msg.pack(fill=tk.X, pady=(4, 0))
+        self._axes_on = {}
+        win.bind("<Escape>", lambda e: win.destroy())
+        self._refresh_axes()
+        self._place_beside(win)
+        win.focus_force()
+
+    def _refresh_axes(self):
+        """Knoepfe je nach Zustand freigeben: X/Y erst nach abgeschlossener Referenzfahrt."""
+        win = self._axes_win
+        if not (win and win.winfo_exists()):
+            return
+        s = self.state
+        manual = self._manual_allowed()
+        for key, b in self._axes_btns.items():
+            on = manual and not s.homing and not (key[0] in "xy" and not s.xy_homed)
+            self._axes_on[key] = on
+            if on:
+                b.config(bg=ACCENT_BLUE if key == "home" else BG_CARD_HOVER, fg=TEXT_WHITE,
+                         cursor="hand2")
+            else:
+                b.config(bg=BG_CARD, fg=TEXT_DARK, cursor="arrow")
+        self.axes_hint.config(
+            text="Keine Verbindung zum Drucker." if not s.connected else
+            "Während eines Druckauftrags gesperrt." if not manual else
+            "Referenzfahrt läuft …" if s.homing else
+            "X und Y sind gesperrt, bis „Home“ ausgeführt wurde – ohne Referenzfahrt "
+            "verweigert der Drucker diese Achsen. Z ist frei." if not s.xy_homed else
+            "Achsen referenziert.")
+        win.after(500, self._refresh_axes)
+
+    def _axes_click(self, key, cmd, sign):
+        if not self._axes_on.get(key):
+            return
+        win = self._axes_win
+        if cmd == "home":
+            if not tk.messagebox.askyesno(APP_NAME, "Alle Achsen referenzieren (Home)?", parent=win):
+                return
+            value, ok_text = None, "Referenzfahrt gestartet."
+        else:
+            try:
+                dist = abs(float(self.axes_var.get().strip().replace(",", ".")))
+            except ValueError:
+                dist = 0
+            if not 0 < dist <= MOVE_MAX_MM:
+                self.axes_msg.config(text=f"Weite: 0,1 bis {MOVE_MAX_MM} mm.", fg=ACCENT_RED)
+                return
+            value = dist * sign
+            ok_text = f"{cmd[-1].upper()} {'+' if sign > 0 else '−'}{dist:g} mm gesendet."
+        self.axes_msg.config(text="Sende …", fg=TEXT_GRAY)
+
+        result = {}
+
+        def run():   # Bewegungen warten auf die Antwort des Druckers -> nicht im GUI-Thread
+            result["err"] = self.on_command(cmd, value) if self.on_command else "Nicht verfügbar"
+
+        def poll():  # Ergebnis im GUI-Thread anzeigen (Tk nicht aus dem Hintergrund-Thread)
+            if not win.winfo_exists():
+                return
+            if "err" not in result:
+                win.after(100, poll)
+                return
+            err = result["err"]
+            self.axes_msg.config(text=err or ok_text, fg=ACCENT_RED if err else ACCENT_GREEN)
+        threading.Thread(target=run, daemon=True).start()
+        poll()
+
+    # ---------- Zusatzfenster: Kamera ----------
+    def _video_source(self):
+        """URL, die das Kamera-Fenster liest: der MJPEG-Proxy der Bridge oder die URL selbst."""
+        url = self.config.get("video_url", "")
+        mode = video_mode(url, self.config.get("video_crop"))
+        if mode == "proxy":
+            host = self.config.get("octoprint_host", "127.0.0.1")
+            if host in ("", "0.0.0.0", "::"):
+                host = "127.0.0.1"
+            return mode, f"http://{host}:{self.config.get('octoprint_port', 5000)}/bridge/video"
+        return mode, url
+
+    def _open_camera(self):
+        if self._cam_win and self._cam_win.winfo_exists():
+            self._cam_win.lift()
+            return
+        mode, src = self._video_source()
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP_NAME} – Kamera")
+        win.configure(bg=BG_DARK)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        self._cam_win = win
+        stop = threading.Event()
+        lbl = tk.Label(win, text="Verbinde …", fg=TEXT_GRAY, bg="#000000", font=("Segoe UI", 10),
+                       width=60, height=18)
+        lbl.pack(padx=10, pady=10)
+
+        def close():
+            stop.set()
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda e: close())
+
+        if mode not in ("proxy", "img"):
+            lbl.config(text="Dieser Stream lässt sich nur auf der Statusseite anzeigen."
+                       if mode == "video" else "ffmpeg fehlt – der Stream ist nicht verfügbar.")
+        else:
+            frame = {}
+            threading.Thread(target=self._camera_reader, args=(src, frame, stop),
+                             daemon=True).start()
+
+            def tick():
+                if stop.is_set() or not win.winfo_exists():
+                    return
+                img = frame.pop("img", None)
+                if img is not None:
+                    photo = ImageTk.PhotoImage(img)
+                    lbl.config(image=photo, text="", width=img.width, height=img.height)
+                    lbl.image = photo
+                elif frame.get("err") and not getattr(lbl, "image", None):
+                    lbl.config(text=frame["err"])
+                win.after(60, tick)
+            tick()
+        self._place_beside(win)
+
+    @staticmethod
+    def _camera_reader(src, frame, stop):
+        """Liest MJPEG (multipart/x-mixed-replace) oder Einzelbilder; legt das neueste Bild
+        verkleinert in frame["img"]. Endet der Stream (Einzelbild-URL), wird neu geladen."""
+        while not stop.is_set():
+            try:
+                with urllib.request.urlopen(src, timeout=15) as r:
+                    read = getattr(r, "read1", r.read)
+                    buf = b""
+                    while not stop.is_set():
+                        chunk = read(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while True:
+                            a = buf.find(b"\xff\xd8")
+                            b = buf.find(b"\xff\xd9", a + 2) if a >= 0 else -1
+                            if b < 0:
+                                break
+                            jpg, buf = buf[a:b + 2], buf[b + 2:]
+                            try:
+                                img = Image.open(io.BytesIO(jpg))
+                                img.load()
+                            except OSError:
+                                continue
+                            img.thumbnail((CAMERA_MAX_W, CAMERA_MAX_W))
+                            frame["img"] = img
+                            frame.pop("err", None)
+                        if len(buf) > 8_000_000:   # Schutz bei kaputtem Stream
+                            buf = b""
+            except Exception as e:
+                frame["err"] = f"Kein Bild von der Kamera ({e})."
+            stop.wait(1)
 
     def _show_msg(self, text, color=TEXT_GRAY, seconds=5):
         self.ctrl_msg.config(text=text, fg=color)
@@ -1888,7 +2254,24 @@ class BridgePopup:
         if self.on_command:
             self.on_command("stop", None)
 
+    def _send_locked(self):
+        """Senden gesperrt, solange der Drucker druckt, pausiert oder aufheizt."""
+        return self.state.status in (1, 2, 8)
+
+    def _refresh_send_btn(self):
+        """Senden-Button grau/inaktiv waehrend eines Drucks (Transfer-Anzeigen nicht ueberschreiben)."""
+        if not (hasattr(self, "send_btn") and self.send_btn.winfo_exists()):
+            return
+        if self.send_btn.cget("text") not in (SEND_TEXT, SEND_LOCKED_TEXT):
+            return   # Transfer-Status ("Sende: 42%", "Gesendet!" …) bleibt stehen
+        if self._send_locked():
+            self.send_btn.config(text=SEND_LOCKED_TEXT, bg=BG_CARD, fg=TEXT_DARK, cursor="arrow")
+        else:
+            self.send_btn.config(text=SEND_TEXT, bg=ACCENT_GREEN, fg=TEXT_WHITE, cursor="hand2")
+
     def _on_send(self):
+        if self._send_locked():
+            return
         path = filedialog.askopenfilename(
             title="GCode-Datei waehlen",
             filetypes=[("GCode", "*.gcode"), ("Alle Dateien", "*.*")]
@@ -1905,7 +2288,8 @@ class BridgePopup:
 
     def _update_send_btn(self, text, color):
         if hasattr(self, "send_btn") and self.send_btn.winfo_exists():
-            self.send_btn.config(text=text, bg=color)
+            self.send_btn.config(text=text, bg=color, fg=TEXT_WHITE)
+            self._refresh_send_btn()
 
     def _schedule_update(self):
         if self.popup and self.popup.winfo_exists():
@@ -1915,6 +2299,14 @@ class BridgePopup:
     def _refresh(self):
         """Aktualisiert alle Anzeigeelemente."""
         s = self.state
+
+        has_cam = bool(self.config.get("video_url"))
+        if has_cam != self._cam_shown:
+            if has_cam:
+                self.cam_btn.pack(side=tk.RIGHT)
+            else:
+                self.cam_btn.pack_forget()
+            self._cam_shown = has_cam
 
         # Status
         status_info = STATUS_LABELS.get(s.status, ("Unbekannt", "", TEXT_GRAY))
@@ -1952,6 +2344,8 @@ class BridgePopup:
         else:
             self.bed_val.config(fg=TEXT_WHITE)
 
+        self._refresh_send_btn()
+
         # Druck-Info + Steuerung
         is_printing = s.status in (1, 2, 8)
         if is_printing:
@@ -1969,7 +2363,10 @@ class BridgePopup:
             else:
                 self.layer_lbl.config(text="")
 
-            self.speed_lbl.config(text="")  # Filament/Ende stehen in der Info-Leiste
+            # Filament/Ende stehen in der Info-Leiste; hier nur der Shutdown-Hinweis
+            armed = self.shutdown_info() if self.shutdown_info else False
+            self.speed_lbl.config(text="⏻ PC wird nach diesem Druck heruntergefahren" if armed else "",
+                                  fg=ACCENT_ORANGE)
 
             # Pack-Reihenfolge sicherstellen: print, ctrl, info
             if not self.print_frame.winfo_ismapped():
@@ -2037,6 +2434,7 @@ class BridgeTool:
         self.config = self._load_config()
         self.state = PrinterState()
         self.spoolman = Spoolman(self)
+        self.shutdown_armed = False   # "PC nach aktuellem Druck herunterfahren" (nicht gespeichert)
         self.mqtt_client = None
         self.popup = None
         self.tray_icon = None
@@ -2206,7 +2604,30 @@ class BridgeTool:
             win.destroy()
 
         btns = tk.Frame(win, bg=BG_DARK)
-        btns.grid(row=row + 3, column=0, columnspan=2, sticky="e", padx=20, pady=(8, 16))
+        btns.grid(row=row + 3, column=0, columnspan=2, sticky="we", padx=20, pady=(8, 16))
+
+        def shutdown_text():
+            return ("Herunterfahren nach Druck aufheben" if self.shutdown_armed
+                    else "PC nach aktuellem Druck herunterfahren")
+
+        def toggle_shutdown():
+            """Nur fuer den laufenden Druck; wird nicht gespeichert."""
+            if not self.shutdown_armed and not self.is_busy():
+                error_lbl.configure(text="Es läuft gerade kein Druck.")
+                return
+            self.shutdown_armed = not self.shutdown_armed
+            logging.info(f"PC nach aktuellem Druck herunterfahren: {self.shutdown_armed}")
+            shutdown_btn.configure(text=shutdown_text(),
+                                   bg=ACCENT_ORANGE if self.shutdown_armed else BG_CARD)
+            error_lbl.configure(text="")
+            if self.popup:
+                self.popup.update_from_mqtt()
+
+        shutdown_btn = tk.Button(btns, text=shutdown_text(), command=toggle_shutdown,
+                                 bg=ACCENT_ORANGE if self.shutdown_armed else BG_CARD,
+                                 fg=TEXT_WHITE, font=("Segoe UI", 10), relief=tk.FLAT,
+                                 cursor="hand2", padx=14, pady=4)
+        shutdown_btn.pack(side=tk.LEFT)
         tk.Button(btns, text="Abbrechen", command=win.destroy, bg=BG_CARD, fg=TEXT_LIGHT,
                   font=("Segoe UI", 10), relief=tk.FLAT, cursor="hand2",
                   padx=14, pady=4).pack(side=tk.RIGHT, padx=(8, 0))
@@ -2520,6 +2941,11 @@ class BridgeTool:
         if job and not printing:
             self._end_job = None
             finished = st.status == 4 or job["progress"] >= 99
+            if self.shutdown_armed:
+                self.shutdown_armed = False   # gilt nur fuer diesen einen Druck
+                logging.info("Druckende: PC wird nach Countdown heruntergefahren")
+                if self.root:
+                    self.root.after(0, lambda: self._show_shutdown_popup(job["file"], finished))
             url = str(self.config.get("finish_url", "") or "").strip()
             if not (url and self.config.get("finish_url_active")):
                 return
@@ -2537,6 +2963,74 @@ class BridgeTool:
             }
             if self.root:
                 self.root.after(0, lambda: self._show_finish_popup(url, payload))
+
+    def _show_shutdown_popup(self, file_name, finished, delay=SHUTDOWN_DELAY_S):
+        """Countdown-Fenster; danach wird der PC hart heruntergefahren, Abbrechen verhindert es."""
+        win = tk.Toplevel(self.root)
+        win.title(f"{APP_NAME} – PC herunterfahren")
+        win.configure(bg=BG_DARK)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        tk.Label(win, text="PC wird heruntergefahren", fg=ACCENT_ORANGE, bg=BG_DARK,
+                 font=("Segoe UI Semibold", 14)).pack(anchor="w", padx=20, pady=(16, 2))
+        tk.Label(win, text=f"{'Druck beendet' if finished else 'Druck abgebrochen'}: {file_name}",
+                 fg=TEXT_GRAY, bg=BG_DARK, font=("Segoe UI", 9), wraplength=440,
+                 justify="left").pack(anchor="w", padx=20)
+        count_lbl = tk.Label(win, text="", fg=TEXT_WHITE, bg=BG_DARK, font=("Segoe UI", 11))
+        count_lbl.pack(anchor="w", padx=20, pady=(12, 2))
+        tk.Label(win, text="Offene Programme werden ohne Rückfrage geschlossen – "
+                           "nicht gespeicherte Daten gehen verloren.",
+                 fg=TEXT_GRAY, bg=BG_DARK, font=("Segoe UI", 9), wraplength=440,
+                 justify="left").pack(anchor="w", padx=20)
+        btns = tk.Frame(win, bg=BG_DARK)
+        btns.pack(fill=tk.X, padx=20, pady=(14, 16))
+        state = {"left": delay, "job": None, "done": False}
+
+        def close():
+            if state["job"]:
+                win.after_cancel(state["job"])
+            state["done"] = True
+            win.destroy()
+
+        def fire():
+            if state["done"]:
+                return
+            close()
+            logging.info("PC wird jetzt heruntergefahren")
+            try:
+                shutdown_pc()
+            except (OSError, subprocess.CalledProcessError) as e:
+                logging.error(f"Herunterfahren fehlgeschlagen: {e}")
+                self.notify(f"Herunterfahren fehlgeschlagen: {e}")
+
+        def cancel():
+            logging.info("Herunterfahren nach Druckende abgebrochen")
+            close()
+
+        def tick():
+            if state["left"] <= 0:
+                fire()
+                return
+            count_lbl.configure(text=f"Herunterfahren in {state['left']} Sekunden")
+            state["left"] -= 1
+            state["job"] = win.after(1000, tick)
+
+        tk.Button(btns, text="Abbrechen", command=cancel, bg=ACCENT_GREEN, fg=TEXT_WHITE,
+                  font=("Segoe UI Semibold", 10), relief=tk.FLAT, cursor="hand2",
+                  padx=14, pady=4).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Button(btns, text="Jetzt herunterfahren", command=fire, bg=BG_CARD, fg=TEXT_LIGHT,
+                  font=("Segoe UI", 10), relief=tk.FLAT, cursor="hand2",
+                  padx=14, pady=4).pack(side=tk.RIGHT)
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        win.bind("<Escape>", lambda e: cancel())
+        tick()
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - win.winfo_width()) // 2
+        y = (win.winfo_screenheight() - win.winfo_height()) // 2 + 60   # unter dem Webhook-Fenster
+        win.geometry(f"+{x}+{y}")
+        win.lift()
+        win.focus_force()
+        return win
 
     def _show_finish_popup(self, url, payload, delay=FINISH_DELAY_S):
         """Popup "Druck beendet" mit Countdown; danach Webhook aufrufen, Abbrechen verhindert es."""
@@ -2655,6 +3149,9 @@ class BridgeTool:
         elif cmd == "stop" and self.mqtt_client:
             self.mqtt_client.print_stop()
         elif cmd == "send_file" and arg:
+            if self.state.status in (1, 2, 8):
+                logging.warning("Senden abgelehnt: Drucker druckt gerade")
+                return
             threading.Thread(target=self._send_file, args=(arg,), daemon=True).start()
         elif cmd in ("set_nozzle", "set_bed", "extrude", "move_x", "move_y", "move_z", "home"):
             err = self.manual_control_error(cmd, arg)
@@ -2664,9 +3161,13 @@ class BridgeTool:
             if cmd == "extrude":
                 self.mqtt_client.extrude(float(arg))
             elif cmd.startswith("move_"):
-                self.mqtt_client.move(cmd[-1].upper(), float(arg))
+                err = self.mqtt_client.move(cmd[-1].upper(), float(arg))
+                if err:
+                    logging.warning(f"Befehl {cmd} {arg}: {err}")
+                    return err
             elif cmd == "home":
-                self.mqtt_client.home()
+                self.state.homing = True   # sofort sichtbar, bevor der Thread startet
+                threading.Thread(target=self.mqtt_client.home, daemon=True).start()
             else:
                 self.mqtt_client.set_temperature("nozzle" if cmd == "set_nozzle" else "bed", arg)
         return None
@@ -2678,8 +3179,12 @@ class BridgeTool:
             return "Keine Verbindung zum Drucker."
         if self.is_busy() or s.status in (1, 2, 8):
             return "Während eines Druckauftrags nicht möglich."
+        if s.homing and cmd in ("home", "move_x", "move_y", "move_z"):
+            return "Referenzfahrt läuft – bitte warten."
         if cmd == "home":
             return None
+        if cmd in ("move_x", "move_y") and not s.xy_homed:
+            return "X/Y erst nach „Home“ möglich."
         try:
             value = float(value)
         except (TypeError, ValueError):
@@ -2764,12 +3269,12 @@ class BridgeTool:
             logging.info("P2P-Transfer fertig (%d DRW-Neuversand)", p2p.resends)
             self.popup.show_transfer_status("Gesendet!", ACCENT_GREEN)
             time.sleep(3)
-            self.popup.show_transfer_status("An Drucker senden", ACCENT_GREEN)
+            self.popup.show_transfer_status(SEND_TEXT, ACCENT_GREEN)
         except Exception as e:
             logging.error("Dateitransfer fehlgeschlagen: %r", e)
             self.popup.show_transfer_status(f"Fehler: {e}", ACCENT_RED)
             time.sleep(5)
-            self.popup.show_transfer_status("An Drucker senden", ACCENT_GREEN)
+            self.popup.show_transfer_status(SEND_TEXT, ACCENT_GREEN)
 
     def _quit(self, icon, item):
         if self.octoprint_server:
@@ -2780,6 +3285,7 @@ class BridgeTool:
         self.root.after(0, self.root.destroy)
 
     def run(self):
+        refresh_autostart()
         self.root = tk.Tk()
         self.root.withdraw()
 
@@ -2790,6 +3296,7 @@ class BridgeTool:
 
         self.popup = BridgePopup(self.root, self.state, self.config,
                                   on_command=self._handle_command, spoolman=self.spoolman)
+        self.popup.shutdown_info = lambda: self.shutdown_armed
 
         # Unvollstaendige Config: Einstellungen oeffnen statt MQTT zu starten
         if self._config_complete():

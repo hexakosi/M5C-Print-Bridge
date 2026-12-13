@@ -25,11 +25,19 @@ Kleines Windows-Tray-Programm, das Druckaufträge aus einem Slicer (z. B. PrusaS
   RTSP/RTMP/HLS wandelt die Bridge mit dem mitgelieferten ffmpeg um, MJPEG und MP4/WebM laufen direkt.
   Über **✂ Ausschnitt** lässt sich auf einem Standbild ein Bildbereich aufziehen –
   danach zeigt die Statusseite nur noch diesen Ausschnitt (z. B. nur das Druckbett).
-- **Achsen bewegen** (außerhalb eines Druckauftrags): Steuerkreuz-Symbol auf der Statusseite öffnet ein
-  Bedienfeld mit Weite in mm, X/Y/Z-Tasten und Home.
+  Im Tray-Dashboard öffnet das **Kamera-Symbol** neben dem Druckernamen den Stream in einem
+  eigenen Fenster (nur sichtbar, wenn eine Videostream-URL eingerichtet ist).
+- **Achsen bewegen** (außerhalb eines Druckauftrags): Das Steuerkreuz-Symbol öffnet auf der Statusseite
+  ein Bedienfeld, im Tray-Dashboard ein eigenes Fenster – jeweils mit Weite in mm, X/Y/Z-Tasten und
+  Home. X und Y sind gesperrt, bis „Home“ ausgeführt und abgeschlossen ist: Ohne Referenzfahrt
+  verweigert der Drucker diese Achsen. Z ist jederzeit frei.
 - **Webhook nach Druckende** (optional): ruft nach dem Druck eine URL auf – z. B. Home Assistant,
   mit 15-Sekunden-Countdown zum Abbrechen (siehe unten).
 - **Mit Windows starten** (Einstellungen): Autostart für den angemeldeten Benutzer.
+- **PC nach aktuellem Druck herunterfahren** (Knopf in den Einstellungen): gilt nur für den laufenden
+  Druck und ist nach jedem Programmstart wieder aus. Die Statusseite zeigt den Hinweis mit
+  „Aufheben“-Knopf. Nach Druckende folgt ein 60-Sekunden-Countdown (abbrechbar), dann fährt der
+  PC **hart** herunter – offene Programme werden ohne Rückfrage geschlossen.
 - **Spoolman-Anbindung** (optional): Mit eingetragener [Spoolman](https://github.com/Donkie/Spoolman)-URL
   zeigt die Statusseite die Spule des aktuellen Drucks mit Farbe und Füllstand – und wie viel nach dem Druck
   übrig bleibt. Die Spule wird anhand von Material, Hersteller und Farbe aus dem G-Code erkannt
@@ -42,6 +50,22 @@ Kleines Windows-Tray-Programm, das Druckaufträge aus einem Slicer (z. B. PrusaS
     Seriennummer, Druckername, P2P-DUID und IP. **Das Passwort wird nicht gespeichert.**
   - *Im LAN suchen* – findet Drucker-IP und P2P-DUID per Broadcast.
   - *Aus Studio übernehmen* – liest User-ID und Seriennummer aus einer vorhandenen Studio-Installation.
+
+## Screenshots
+
+<p align="center"><img src="screenshots/statusseite.png" alt="Statusseite im Browser bzw. im Geräte-Tab des Slicers" width="900"><br>
+<sub>Statusseite (Browser bzw. Tab „Gerät“ im Slicer) – Fortschritt, Temperaturen, Spoolman-Spule, Kamera, Steuerung</sub></p>
+
+<table>
+<tr>
+<td align="center" valign="top"><img src="screenshots/tray-dashboard.png" alt="Tray-Dashboard während eines Drucks" width="260"><br>
+<sub>Tray-Dashboard (Linksklick aufs Tray-Icon)</sub></td>
+<td align="center" valign="top"><img src="screenshots/achsen-fenster.png" alt="Fenster Achsen bewegen" width="300"><br>
+<sub>Achsen bewegen (Steuerkreuz-Symbol) – während eines Drucks gesperrt</sub></td>
+<td align="center" valign="top"><img src="screenshots/einstellungen.png" alt="Einstellungen der Bridge" width="380"><br>
+<sub>Einstellungen (Rechtsklick aufs Tray-Icon; Beispieldaten)</sub></td>
+</tr>
+</table>
 
 ## Installation
 
@@ -82,6 +106,25 @@ API-Key leer lassen. Danach „Senden und drucken“.
 Die Statusseite (Status, Fortschritt, Temperaturen, Pause/Fortsetzen/Stopp) ist auch im Browser
 unter `http://127.0.0.1:5000/` erreichbar.
 
+### Statusseite im Netzwerk (Handy, Tablet)
+
+Standardmäßig ist die Bridge nur auf diesem PC erreichbar (**OctoPrint-Endpunkt** `127.0.0.1`).
+Für den Zugriff von anderen Geräten im Heimnetz:
+
+1. Rechtsklick aufs Tray-Icon → **Einstellungen** → **OctoPrint-Endpunkt** auf `0.0.0.0` setzen
+   (= auf allen Netzwerkkarten) und speichern.
+2. Fragt die Windows-Firewall nach, den Zugriff nur für **private Netzwerke** erlauben.
+3. Auf dem Handy `http://<IP-des-PCs>:5000/` öffnen – die IP zeigt `ipconfig` unter „IPv4-Adresse“.
+   Am besten im Router eine feste IP für den PC vergeben.
+
+Der Slicer auf dem PC kann weiter `http://127.0.0.1:5000` verwenden.
+
+> **Hinweis:** Die Statusseite hat keine Anmeldung. Jedes Gerät im Netzwerk kann damit den Druck
+> pausieren/stoppen, heizen und die Achsen bewegen und sieht die Kamera – inklusive einer in der
+> Videostream-URL enthaltenen Benutzer-/Passwort-Angabe. Der OctoPrint-API-Key schützt nur Upload
+> und Druckstart. `0.0.0.0` daher nur im eigenen, vertrauenswürdigen Heimnetz verwenden und den Port
+> nie im Router freigeben.
+
 ## Webhook nach Druckende (z. B. Home Assistant)
 
 In den Einstellungen unter **„Webhook nach Druckende“** eine URL eintragen und **„aktiv“** anhaken.
@@ -99,7 +142,7 @@ einen `POST` mit JSON:
   "duration": "02:14:05",
   "duration_s": 8045,
   "filament_g": 72.6,
-  "bridge": "M5C Print Bridge 1.0.4"
+  "bridge": "M5C Print Bridge 1.0.6"
 }
 ```
 
